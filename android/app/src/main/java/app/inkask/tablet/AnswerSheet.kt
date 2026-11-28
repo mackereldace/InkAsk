@@ -240,7 +240,12 @@ internal fun AnswerSheet(
                             cited.forEach { CitationControl(it, onSource) }
                             val provided = sources.map { it.optInt("page") }.distinct().size
                             Control("本次提供的材料 · ${sources.size} 个片段 · $provided 页") { materialsExpanded = !materialsExpanded }
-                            if (materialsExpanded) sources.forEach { CitationControl(it, onSource) }
+                            if (materialsExpanded) {
+                                answer.optString("coverage").takeIf { it.isNotBlank() }?.let {
+                                    Text(it, color = Muted, fontSize = 12.sp)
+                                }
+                                sources.forEach { CitationControl(it, onSource) }
+                            }
                         }
                     }
                 }

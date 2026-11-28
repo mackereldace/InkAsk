@@ -1,0 +1,35 @@
+package app.inkask.tablet
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class PdfQuestionContextTest {
+    @Test
+    fun indexesNearTheCurrentPageBeforeEarlierPages() {
+        assertEquals(listOf(152, 151, 153, 150, 154, 149, 155), priorityPdfPages(300, listOf(152)))
+        assertEquals(listOf(1, 2, 3, 4, 5), priorityPdfPages(5, listOf(1, 3)))
+    }
+
+    @Test
+    fun mergesNewTextWithoutReplacingCompletedOcr() {
+        val ocr = page(151, "ocr", "ready", "扫描页的 OCR")
+        val pending = page(150, "native", "pending", "")
+        val project = JSONObject().put("pages", JSONArray(listOf(ocr, pending)))
+        project.mergeNativePdfIndex(listOf(
+            page(150, "native", "ready", "定理 2.4.15"),
+            page(151, "native", "empty", ""),
+            page(152, "native", "ready", "当前原文"),
+        ))
+
+        val pages = project.getJSONArray("pages").objects().associateBy { it.getInt("page") }
+        assertEquals(setOf(150, 151, 152), pages.keys)
+        assertEquals("定理 2.4.15", pages.getValue(150).getString("text"))
+        assertEquals("扫描页的 OCR", pages.getValue(151).getString("text"))
+    }
+
+    private fun page(number: Int, source: String, status: String, text: String) =
+        JSONObject().put("page", number).put("source", source).put("status", status)
+            .put("text", text).put("words", JSONArray())
+}

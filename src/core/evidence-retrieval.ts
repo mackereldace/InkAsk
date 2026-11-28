@@ -1,8 +1,9 @@
-import type { Anchor, Note, Project, Rect } from "../types";
+import type { Anchor, Note, PageText, Project, Rect } from "../types";
 import type { EvidenceBlock } from "./evidence-types";
 import { anchorEvidenceBlocks, pageEvidenceBlocks } from "./evidence-blocks";
 import { anchorFragments, anchorPage } from "./pdf-anchor";
-import { PDF_STRUCTURE_LABELS } from "./pdf-analysis";
+import { pdfTextDigest } from "./pdf-analysis";
+import { explicitPageReferences, numberedReferences, rawStatementPages, searchablePageText } from "./pdf-references";
 
 const MAX_EVIDENCE = 3;
 const common = new Set(["什么", "怎么", "如何", "这个", "那个", "一个", "这里", "后面", "使用", "条件", "问题", "请问", "解释", "中的", "的是", "什么是", "原文", "引用", "参考", "来源", "本次", "提供", "片段", "文档", "the", "and", "this", "that", "with", "from", "what", "how", "why", "is", "of", "to", "in", "on", "for", "as", "an"]);
@@ -106,55 +107,117 @@ function pool(project: Project): readonly EvidenceBlock[] {
   return blocks;
 }
 
-function namedStructures(blocks: readonly EvidenceBlock[], note: Note, question: string): EvidenceBlock[] {
-  const references = question.normalize("NFKC").matchAll(/(?:(定理|命题|引理|推论|定义|例题|公式|式)\s*[:：]?[ (]*(\d+(?:\s*\.\s*\d+)*))|(\d+(?:\s*\.\s*\d+)+)/g);
-  const found: EvidenceBlock[] = [];
-  for (const [, label, labelled, bare] of references) {
-    if (label === "式" || label === "公式") continue;
-    const number = (labelled ?? bare).replace(/\s+/g, "");
-    const matching = blocks.filter(block => block.structure?.number === number);
-    const statements = matching.filter(block => block.structure!.kind !== "proof" && block.structure!.kind !== "remark" &&
-      !block.structure!.continuesFromPrevious && (!label || PDF_STRUCTURE_LABELS[block.structure!.kind] === label));
-    const statement = statements.sort((a, b) => Math.abs(a.page - note.anchor.page) - Math.abs(b.page - note.anchor.page))[0];
-    if (!statement) continue;
-    found.push(statement);
-    let part = statement;
-    while (part.structure?.continuesOnNext && found.length < MAX_EVIDENCE) {
-      const next = matching.find(block => block.page === part.page + 1 &&
-        block.structure?.continuesFromPrevious && block.structure.kind === part.structure?.kind);
-      if (!next) break;
-      part = next;
-      found.push(next);
-    }
-  }
-  if (/证明|推导|why|proof|derive/i.test(question)) {
-    for (const statement of [...found]) {
-      const proof = blocks.find(block => block.structure?.kind === "proof" &&
-        block.structure.number === statement.structure?.number && block.page >= statement.page &&
-        !block.structure.continuesFromPrevious && (block.page !== statement.page || block.start >= statement.end));
-      if (!proof) continue;
-      found.push(proof);
-      if (proof.structure?.continuesOnNext) {
-        const continuation = blocks.find(block => block.page === proof.page + 1 && block.structure?.kind === "proof" &&
-          block.structure.number === proof.structure?.number && block.structure.continuesFromPrevious);
-        if (continuation) found.push(continuation);
-      }
-    }
-  }
-  return found;
+const MAX_TARGETED_EVIDENCE = 6;
+
+function numberedTargets(pages: readonly PageText[], question: string, anchor: number) {
+  const references = numberedReferences(question);
+  if (!references.length) return [];
+  const structures = pages.filter(page => page.analysis).flatMap(page => pageEvidenceBlocks(page).filter(block => block.structure));
+  const byDistance = <T extends { page: number }>(a: T, b: T) =>
+    Math.abs(a.page - anchor) - Math.abs(b.page - anchor) || a.page - b.page;
+  return references.map(reference => {
+    const blocks = structures.filter(block => block.structure!.number.replace(/\s+/g, "") === reference.number);
+    const statement = blocks.filter(block => {
+      const structure = block.structure!;
+      return structure.kind !== "proof" && structure.kind !== "remark" && !structure.continuesFromPrevious &&
+        (!reference.kind || reference.kind === structure.kind);
+    }).sort(byDistance)[0];
+    const page = statement?.page ?? rawStatementPages(pages, reference).sort(byDistance)[0]?.page;
+    return { number: reference.number, page, statement, blocks };
+  });
 }
 
-export function selectEvidence(project: Project, note: Note, question: string): EvidenceBlock[] {
-  const blocks = pool(project), query = `${note.anchor.quote}\n${note.branchQuote ?? ""}\n${question}`;
-  const selected: EvidenceBlock[] = [];
+export function referenceStatementPages(pages: readonly PageText[], question: string, anchor: number): number[] {
+  return [...new Set(numberedTargets(pages, question, anchor).flatMap(target => target.page === undefined ? [] : [target.page]))];
+}
+
+function fullPage(page: PageText | undefined, label: string): EvidenceBlock | undefined {
+  if (!page) return;
+  const text = searchablePageText(page);
+  if (!text.trim()) return;
+  return { id: `p${page.page}:full:${pdfTextDigest(text)}`, page: page.page, text, start: 0, end: text.length,
+    rects: [], role: "body", label };
+}
+
+function continuedParts(start: EvidenceBlock, matching: EvidenceBlock[]): EvidenceBlock[] {
+  const parts = [start];
+  while (parts.length < MAX_TARGETED_EVIDENCE) {
+    const last = parts[parts.length - 1];
+    if (!last.structure?.continuesOnNext) break;
+    const next = matching.find(block => block.page === last.page + 1 &&
+      block.structure?.kind === last.structure?.kind && block.structure?.continuesFromPrevious);
+    if (!next) break;
+    parts.push(next);
+  }
+  return parts;
+}
+
+export function targetedEvidence(project: Project, note: Note, question: string) {
+  const requested = explicitPageReferences(question);
+  const targets = numberedTargets(project.pages, question, note.anchor.page);
+  const missing: string[] = [];
+  if (!requested.length && !targets.length) return { blocks: [] as EvidenceBlock[], missing };
+
+  const pages = new Map(project.pages.map(page => [page.page, page]));
+  const initial: EvidenceBlock[] = [];
+  const continuation: EvidenceBlock[] = [];
+  const compareOrProve = /证明|推导|为什么|相比|比较|对比|区别|强在|弱在|更强|更弱|why|proof|derive|compare|stronger|weaker|difference/i.test(question);
+  for (const number of requested) {
+    const block = fullPage(pages.get(number), "指定页全文");
+    if (block) initial.push(block);
+    else if (number > project.document.pageCount) missing.push(`第 ${number} 页超出 PDF 页数`);
+    else missing.push(`第 ${number} 页暂无可检索文字`);
+  }
+  for (const { number, page, statement, blocks } of targets) {
+    if (page === undefined) {
+      missing.push(`暂未定位到编号 ${number} 的陈述`);
+      continue;
+    }
+    const statementParts = statement ? continuedParts(statement, blocks) : [];
+    const last = statementParts.at(-1);
+    const proof = compareOrProve && last ? blocks.filter(block => block.structure?.kind === "proof" &&
+      !block.structure.continuesFromPrevious && (block.page > last.page || (block.page === last.page && block.start >= last.end)))
+      .sort((a, b) => a.page - b.page || a.start - b.start)[0] : undefined;
+
+    if (statement && (!compareOrProve || proof)) {
+      initial.push(statement);
+      continuation.push(...statementParts.slice(1));
+      if (proof) continuation.push(...continuedParts(proof, blocks));
+    } else {
+      const body = fullPage(pages.get(page), `编号 ${number} 所在页全文`);
+      const next = fullPage(pages.get(page + 1), "相邻页全文");
+      if (body) initial.push(body);
+      else if (statement) initial.push(statement);
+      if (next) continuation.push(next);
+      else if (compareOrProve && page < project.document?.pageCount) missing.push(`第 ${page + 1} 页暂无可检索文字，无法核对后续内容`);
+    }
+  }
+  const ordered = [...initial, ...continuation];
+  const fullPages = new Set(ordered.filter(block => block.id.includes(":full:")).map(block => block.page));
+  const selected = ordered.filter(block => block.id.includes(":full:") || !fullPages.has(block.page));
+  const deduped = new Map<string, EvidenceBlock>();
+  for (const block of selected) if (!deduped.has(block.id)) deduped.set(block.id, block);
+  return { blocks: [...deduped.values()].slice(0, MAX_TARGETED_EVIDENCE), missing: [...new Set(missing)] };
+}
+
+export function selectEvidence(
+  project: Project, note: Note, question: string, targeted = targetedEvidence(project, note, question),
+): EvidenceBlock[] {
+  const query = `${note.anchor.quote}\n${note.branchQuote ?? ""}\n${question}`;
+  const selected = targeted.blocks.filter(block => !anchorFragments(note.anchor)
+    .some(fragment => fragment.page === block.page && identity(block.text) === identity(fragment.quote)));
+  if (selected.length >= MAX_EVIDENCE) return selected;
+  const blocks = pool(project);
+  const targetedIds = new Set(selected.map(block => block.id));
+  const selectedFullPages = new Set(selected.filter(block => block.id.includes(":full:")).map(block => block.page));
   const add = (block: EvidenceBlock) => {
     if (block.role === "marginal" || block.role === "heading" || (block.role === "caption" && !imageQuery(query))) return;
-    if (anchorFragments(note.anchor).some(fragment => fragment.page === block.page && identity(block.text) === identity(fragment.quote))) return;
+    if (selectedFullPages.has(block.page) || anchorFragments(note.anchor).some(fragment => fragment.page === block.page && identity(block.text) === identity(fragment.quote))) return;
     const next = deduplicateEvidence([...selected, block]);
-    if (next.length <= MAX_EVIDENCE) { selected.length = 0; selected.push(...next); }
+    if (next.length <= MAX_EVIDENCE && [...targetedIds].every(id => next.some(item => item.id === id))) {
+      selected.length = 0; selected.push(...next);
+    }
   };
-  const named = namedStructures(blocks, note, question);
-  for (const block of named) add(block);
 
   const local = anchorFragments(note.anchor).flatMap(fragment => {
     const page = project.pages.find(page => page.page === fragment.page && (page.status === "ready" || page.analysis));

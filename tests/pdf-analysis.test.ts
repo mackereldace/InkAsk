@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildContext } from "../src/core/context";
 import { pageEvidenceBlocks } from "../src/core/evidence-blocks";
-import { selectEvidence } from "../src/core/evidence-retrieval";
+import { referenceStatementPages, selectEvidence } from "../src/core/evidence-retrieval";
 import { applicablePdfAnalysis, parsePdfAnalysis, pdfAnalysisPrompt } from "../src/core/pdf-analysis";
 import { DEFAULT_TEMPLATES } from "../src/core/templates";
 import type { Note, PageText, Project } from "../src/types";
@@ -62,6 +62,8 @@ describe("AI PDF analysis", () => {
     expect(evidence.map(block => [block.page, block.role])).toEqual([[150, "theorem"], [150, "proof"], [151, "proof"]]);
     expect(evidence[2].text).toContain("f(y)≤f(z)");
     expect(evidence[2].text).not.toContain("接下来");
+    expect(selectEvidence(project, note, "比 ２.４.１５ 强在哪里？").map(block => [block.page, block.role]))
+      .toEqual([[150, "theorem"], [150, "proof"], [151, "proof"]]);
     expect(selectEvidence(project, note, "式 (2.4.15) 的右边是什么？").some(block => block.structure?.kind === "theorem")).toBe(false);
   });
 
@@ -76,5 +78,41 @@ describe("AI PDF analysis", () => {
     const project = { pages: [corrected], document: { name: "scan.pdf", pageCount: 1 }, assets: [] } as unknown as Project;
     expect(buildContext({ project, note, template, question: "转写出的一整行" }).coverage).toContain("1/1");
     expect(() => parsePdfAnalysis('{"pages":[]}', [source], [1])).toThrow("缺少目标页面");
+  });
+});
+
+describe("prioritizing an explicitly referenced PDF page or statement", () => {
+  const note = { anchor: { page: 152, quote: "原来的选区。", rects: [] }, inheritedHistory: [], messages: [], draftAssetIds: [] } as unknown as Note;
+  const template = DEFAULT_TEMPLATES[0];
+  const project = { pages, document: { name: "analysis.pdf", pageCount: 180 }, assets: [] } as unknown as Project;
+
+  it("finds the raw statement two pages away and keeps its next page for the proof", () => {
+    const references = [...pages, page(153, "我们沿用定理 2.4.15 的记号。"), page(154, "式（2.4.15）")];
+    const question = "比 ２．４．１５ 强在哪里？";
+    expect(referenceStatementPages(references, question, 153)).toEqual([150]);
+    const evidence = selectEvidence({ ...project, pages: references }, note, question);
+    expect(evidence.slice(0, 2).map(block => block.page)).toEqual([150, 151]);
+    expect(evidence[0].text).toContain(proof);
+    expect(evidence[1].text).toContain(continued);
+    expect(referenceStatementPages(references, "式 (2.4.15) 的右边是什么？", 153)).toEqual([]);
+    expect(referenceStatementPages(references, "2.43 倍吗？", 153)).toEqual([]);
+  });
+
+  it("includes requested pages and reports missing text explicitly", () => {
+    const result = buildContext({
+      project: { ...project, pages: [...pages, page(153, "")] }, note, template,
+      question: "结合第 150 页和第 153 页，解释这个条件。",
+    });
+    expect(result.sources[1].page).toBe(150);
+    expect(result.sources[1].text).toContain(proof);
+    expect(result.coverage).toContain("第 153 页暂无可检索文字");
+    expect(result.prompt).toContain("【指定材料状态】");
+  });
+
+  it("retains referenced material before large older chat history", () => {
+    const withHistory = { ...note, inheritedHistory: [{ role: "user", content: "旧上下文".repeat(3000) }] } as Note;
+    const result = buildContext({ project, note: withHistory, template, question: "请看第 150 页。", budget: 5_000 });
+    expect(result.sources[1]?.page).toBe(150);
+    expect(result.history).toEqual([]);
   });
 });

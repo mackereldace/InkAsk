@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +21,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,9 +35,9 @@ import org.json.JSONObject
 internal fun SelectionPanel(
     quote: String, imageOnly: Boolean, cropAvailable: Boolean, configured: Boolean, busy: Boolean,
     modifier: Modifier, maxHeight: Dp, bottom: Boolean, templates: List<JSONObject>,
-    draft: JSONObject?, savedImages: List<AttachmentPreview>, core: SharedReadingCore,
+    draft: JSONObject?, savedImages: List<AttachmentPreview>, core: SharedReadingCore, pageCount: Int,
     onDismiss: () -> Unit,
-    submit: (String, String, Boolean, List<Uri>, JSONObject?, Boolean, List<String>) -> Unit,
+    submit: (String, String, Boolean, List<Uri>, JSONObject?, Boolean, List<String>, List<Int>) -> Unit,
     settings: () -> Unit, report: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -51,17 +53,20 @@ internal fun SelectionPanel(
     var question by remember { mutableStateOf(draft?.optString("draft").orEmpty()) }
     var capture by remember { mutableStateOf(imageOnly) }
     var images by remember { mutableStateOf(emptyList<Uri>()) }
+    var attachedPages by remember { mutableStateOf(emptyList<Int>()) }
+    var pageInput by remember { mutableStateOf<String?>(null) }
     var retained by remember { mutableStateOf(savedImages) }
     var template by remember { mutableStateOf(templates.firstOrNull { it.optString("id") == draft?.optString("templateId") }) }
     var tasksOpen by remember { mutableStateOf(false) }
     fun attach(uris: List<Uri>) {
         val incoming = (images + uris).distinct()
-        if (incoming.size + retained.size > 4) report("每次最多附 4 张图片。") else images = incoming
+        if (incoming.size + retained.size + attachedPages.size > 4) report("每次最多附 4 张图片。") else images = incoming
     }
     fun send(task: String = if (question.isBlank()) "explain" else "custom", save: Boolean = false) {
         if (busy) return
         if (configured || save) {
-            submit(question, template?.getString("task") ?: task, capture, images, template, save, retained.map { it.id })
+            submit(question, template?.getString("task") ?: task, capture, images, template, save,
+                retained.map { it.id }, attachedPages)
         } else settings()
     }
 
@@ -102,6 +107,31 @@ internal fun SelectionPanel(
                     retained = retained.filterNot { it.id == id }
                     images = images.filterNot { it.toString() == id }
                 }
+                if (attachedPages.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (page in attachedPages) Control("第 $page 页 ×", "移除第 $page 页页图", enabled = !busy) {
+                            attachedPages = attachedPages - page
+                        }
+                    }
+                }
+                pageInput?.let { input ->
+                    val number = input.toIntOrNull()?.takeIf { it in 1..pageCount && it !in attachedPages }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            input, { pageInput = it.filter(Char::isDigit).take(7) },
+                            label = { Text("PDF 页码（1–$pageCount）") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            enabled = !busy, modifier = Modifier.weight(1f),
+                        )
+                        Control("添加", enabled = !busy && number != null) {
+                            if (attachedPages.size + images.size + retained.size >= 4) report("每次最多附 4 张图片。")
+                            else {
+                                attachedPages = attachedPages + requireNotNull(number)
+                                pageInput = null
+                            }
+                        }
+                    }
+                }
                 FlowRow(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -112,6 +142,7 @@ internal fun SelectionPanel(
                         Text("附选区截图", color = Muted, fontSize = 13.sp)
                     }
                     AttachmentControls(::attach, report)
+                    Control("附本书页图", enabled = !busy) { pageInput = if (pageInput == null) "" else null }
                     TemplateMenu(templates, template?.getString("id"), automatic = true) { template = it }
                 }
             }

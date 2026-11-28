@@ -13,7 +13,7 @@ import {
   type TemplateVariable,
   type TemplateVariables,
 } from "./templates";
-import { selectEvidence } from "./evidence-retrieval";
+import { selectEvidence, targetedEvidence } from "./evidence-retrieval";
 import { applicablePdfAnalysis } from "./pdf-analysis";
 import { anchorFragments } from "./pdf-anchor";
 
@@ -150,6 +150,7 @@ function renderPrompt(
   input: BuildContextInput,
   coverage: string,
   sources: Source[],
+  missingReferences: string[],
 ): string {
   const { project, note, question, template } = input;
   const variables: TemplateVariables = {
@@ -173,14 +174,18 @@ function renderPrompt(
   const readingOrigin = note.parentId
     ? "【当前阅读位置】\n用户正在阅读上一层 AI 回答，当前选文来自该回答，不是 PDF 原文。请结合继承的对话理解这段回答；下方带来源 ID 的文档片段仍来自原始 PDF。\n\n"
     : "";
-  return `${SYSTEM_PROMPT}\n\n${readingOrigin}${userPrompt}`;
+  const referenceNotes = missingReferences.length
+    ? `\n\n【指定材料状态】\n${missingReferences.join("；")}。如果提供的材料不足以回答，请说清楚缺哪部分。`
+    : "";
+  return `${SYSTEM_PROMPT}\n\n${readingOrigin}${userPrompt}${referenceNotes}`;
 }
 
 export function buildContext(input: BuildContextInput): ContextResult {
   const budget = Math.max(1, input.budget ?? DEFAULT_BUDGET);
-  const coverage = pageCoverage(input.project);
+  const targeted = targetedEvidence(input.project, input.note, input.question);
+  const coverage = [pageCoverage(input.project), ...targeted.missing.map(message => message + "。")].join(" ");
   const fixedSources = rootSources(input.note);
-  const candidates = selectEvidence(input.project, input.note, input.question);
+  const candidates = selectEvidence(input.project, input.note, input.question, targeted);
   const allHistory = currentHistory(input.note);
   const history = allHistory.slice(-MAX_HISTORY_MESSAGES);
   const initialImages = imageOccurrences(input.note, history);
@@ -208,13 +213,18 @@ export function buildContext(input: BuildContextInput): ContextResult {
     historyCost(selectedHistory) +
     imageOccurrences(input.note, selectedHistory) * APPROX_CHARS_PER_IMAGE;
 
-  let prompt = renderPrompt(input, coverage, makeSources(sourceCount));
+  let prompt = renderPrompt(input, coverage, makeSources(sourceCount), targeted.missing);
   let selectedHistory = history.slice(historyStart);
 
+  while (targeted.blocks.length && cost(prompt, selectedHistory) > budget && historyStart < history.length) {
+    historyStart += 1;
+    truncated = true;
+    selectedHistory = history.slice(historyStart);
+  }
   while (cost(prompt, selectedHistory) > budget && sourceCount > 0) {
     sourceCount -= 1;
     truncated = true;
-    prompt = renderPrompt(input, coverage, makeSources(sourceCount));
+    prompt = renderPrompt(input, coverage, makeSources(sourceCount), targeted.missing);
   }
   while (
     cost(prompt, selectedHistory) > budget &&

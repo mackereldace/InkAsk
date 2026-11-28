@@ -16,6 +16,10 @@ internal class SharedReadingCore(context: Context) {
         JSONObject(run("context", JSONObject().put("project", project).put("note", note)
             .put("question", question).put("template", template)))
 
+    fun pdfReferences(question: String, pages: Collection<JSONObject> = emptyList(), anchor: Int = 1): JSONObject =
+        JSONObject(run("pdfReferences", JSONObject().put("question", question)
+            .put("pages", JSONArray(pages)).put("anchor", anchor)))
+
     fun pdfAnalysisPrompt(pages: List<JSONObject>, target: Int): String =
         run("pdfAnalysis", JSONObject().put("pages", JSONArray(pages)).put("targets", JSONArray(listOf(target))))
 

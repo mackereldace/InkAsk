@@ -162,27 +162,22 @@ internal fun ReaderScreen(
     LaunchedEffect(page, pdf) {
         rawText = withContext(Dispatchers.IO) { runCatching { pdf.text(page) }.getOrDefault("") }
     }
+    val latestIndexedPages by rememberUpdatedState(pages)
     LaunchedEffect(pdf) {
         if (!pdf.canSelectText) return@LaunchedEffect
-        val remaining = (1..pdf.pageCount).filter { number -> pages[number]?.missingNativeTextBounds() != false }
+        val remaining = (1..pdf.pageCount).filter { latestIndexedPages[it]?.needsNativePdfIndex() != false }.toMutableSet()
         try {
-            remaining.chunked(8).forEach { batch ->
-                publishProject(withContext(Dispatchers.IO) {
-                    val next = batch.mapNotNull { index -> runCatching { pdf.index(index) }.getOrNull() }
-                    workspace.update(doc.item.id) { current ->
-                        val records = current.getJSONArray("pages")
-                        val stored = records.objects().withIndex().associateBy { it.value.getInt("page") }
-                        next.forEach { indexed ->
-                            val previous = stored[indexed.getInt("page")]
-                            if (previous == null) records.put(indexed)
-                            else if (previous.value.missingNativeTextBounds() && !indexed.missingNativeTextBounds()) {
-                                if (previous.value.optString("text") == indexed.optString("text")) {
-                                    previous.value.currentPdfAnalysis()?.let { indexed.put("analysis", it) }
-                                }
-                                records.put(previous.index, indexed)
-                            }
-                        }
-                    }
+            while (remaining.isNotEmpty()) {
+                val nearby = priorityPdfPages(pdf.pageCount, listOf(page))
+                val batch = (nearby.asSequence() + remaining.asSequence()).filter { it in remaining }.distinct().take(8).toList()
+                remaining.removeAll(batch.toSet())
+                val known = latestIndexedPages
+                val next = withContext(Dispatchers.IO) {
+                    batch.filter { known[it]?.needsNativePdfIndex() != false }
+                        .mapNotNull { index -> runCatching { pdf.index(index) }.getOrNull() }
+                }
+                if (next.isNotEmpty()) publishProject(withContext(Dispatchers.IO) {
+                    workspace.update(doc.item.id) { it.mergeNativePdfIndex(next) }
                 })
                 delay(20)
             }
@@ -242,7 +237,8 @@ internal fun ReaderScreen(
 
     fun request(selected: QuestionSelection, question: String, task: String, screenshot: Boolean,
                 existing: JSONObject? = null, retry: Boolean = false, externalImages: List<Uri> = emptyList(),
-                templateId: String? = null, saveOnly: Boolean = false, retainedImages: List<String>? = null) {
+                templateId: String? = null, saveOnly: Boolean = false, retainedImages: List<String>? = null,
+                attachedPages: List<Int> = emptyList()) {
         val existingId = (existing ?: selected.draft)?.getString("id")
         val submission = selected.submission
         val askId = existingId ?: submission.noteId
@@ -257,17 +253,18 @@ internal fun ReaderScreen(
         val needsImage = range?.quote?.isBlank() == true
         val captures = if (screenshot || needsImage) range?.fragments.orEmpty() else emptyList()
         val captureRotation = rotation
-        if (captures.size + externalImages.size > 4) {
+        if (captures.size + externalImages.size + attachedPages.size > 4) {
             report(if (captures.size > 4) "跨页选区超过 4 页，请缩小截图范围，或取消附图后使用完整选文提问。"
                 else "每次最多附 4 张图片。")
             return
         }
-        if (!saveOnly && configured?.images != true && (captures.isNotEmpty() || externalImages.isNotEmpty())) {
+        if (!saveOnly && configured?.images != true && (captures.isNotEmpty() || externalImages.isNotEmpty() || attachedPages.isNotEmpty())) {
             report("当前模型未开启图片输入支持。")
             return
         }
         report("")
         val origin = noteId to messageId
+        val readerPage = page
         val draftMessageCount = selected.draft?.getJSONArray("messages")?.length()
         val pending = scope.launch(start = CoroutineStart.LAZY) {
             val now = System.currentTimeMillis()
@@ -284,11 +281,16 @@ internal fun ReaderScreen(
                     } + externalImages.map { uri ->
                         val (name, bytes) = workspace.readImage(uri)
                         QuestionImage(name, bytes)
-                    }
+                    } + attachedPages.map { number -> pdf.questionPageImage(number, captureRotation) }
+                    val indexed = if (!saveOnly && !retry && pdf.canSelectText) {
+                        preparePdfQuestionIndex(pdf, workspace.core, workspace.project(doc.item.id), text,
+                            range?.fragments.orEmpty().map { it.page }, existingId ?: selected.answer?.noteId, readerPage)
+                    } else emptyList()
                     var draft: RequestDraft? = null
                     val updated = workspace.updateWithImages(doc.item.id, files, skip = {
                         it.hasCommittedSubmission(askId, submission, saveOnly, retryTarget, draftMessageCount)
                     }) { content, ids ->
+                        content.mergeNativePdfIndex(indexed)
                         val notes = content.getJSONArray("notes")
                         val index = notes.objects().indexOfFirst { it.getString("id") == askId }
                         val saved = notes.optJSONObject(index)
@@ -752,10 +754,11 @@ internal fun ReaderScreen(
                     selected.range != null, profile != null, selected.submission.noteId in requests,
                     modifier = overlay.onSizeChanged { popupSize = it }, maxHeight = maxHeight * .72f, bottom = bottom,
                     templates = model.templates(project), draft = selected.draft, savedImages = previews, core = workspace.core,
+                    pageCount = pdf.pageCount,
                     onDismiss = { if (selection?.submission == selected.submission) selection = null },
-                    submit = { question, task, screenshot, images, template, save, retained ->
+                    submit = { question, task, screenshot, images, template, save, retained, attachedPages ->
                         request(selected, question, task, screenshot, externalImages = images,
-                            templateId = template?.getString("id"), saveOnly = save, retainedImages = retained)
+                            templateId = template?.getString("id"), saveOnly = save, retainedImages = retained, attachedPages = attachedPages)
                     },
                     settings = openSettings, report = report)
             }
