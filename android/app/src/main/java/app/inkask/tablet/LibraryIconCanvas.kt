@@ -232,6 +232,10 @@ internal class LibraryIconPreferences(private val preferences: SharedPreferences
 
     fun snaps(folder: String?): Boolean = preferences.getBoolean(snapKey(folder), false)
 
+    fun gridView(): Boolean = preferences.getBoolean("grid-view", true)
+
+    fun setGridView(grid: Boolean) = preferences.edit().putBoolean("grid-view", grid).apply()
+
     fun setSnap(folder: String?, enabled: Boolean) {
         preferences.edit().putBoolean(snapKey(folder), enabled).apply()
     }

@@ -1,20 +1,26 @@
 package app.inkask.tablet
 
+import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -103,12 +109,12 @@ internal fun libraryMarqueeBounds(origin: Offset, point: Offset, viewport: Rect)
 }
 
 internal class LibraryDragInteraction(private val grid: Boolean, private val canvasPlacement: Boolean) {
-    data class Source(val item: LibraryItem, val coordinates: LayoutCoordinates, val order: Int)
+    data class Source(val item: LibraryItem, val coordinates: LayoutCoordinates, val order: Int, val cover: Bitmap?)
 
     data class Session(
         val id: Int, val items: Set<LibraryItem>, val grabbed: LibraryItem, val point: Offset,
         val origin: Offset, val grabOffset: Offset, val iconSize: Int, val moving: Boolean = false,
-        val destination: LibraryDropSite? = null, val placing: Boolean = false,
+        val destination: LibraryDropSite? = null, val placing: Boolean = false, val cover: Bitmap? = null,
     ) {
         val center get() = point + grabOffset
     }
@@ -165,7 +171,7 @@ internal class LibraryDragInteraction(private val grid: Boolean, private val can
         val origin = iconCenter(grabbed) ?: point
         val size = libraryItemIconSize(grabbed.folder, grid)
         val offset = if (grid) origin - point else Offset(0f, if (mouse) 0f else (origin.y - point.y).coerceAtMost(0f))
-        session = Session(++id, items, grabbed, point, origin, offset, size)
+        session = Session(++id, items, grabbed, point, origin, offset, size, cover = sources[grabbed]?.cover)
     }
 
     fun update(point: Offset, rules: LibraryDropRules, tolerance: Float) {
@@ -386,9 +392,23 @@ internal fun Modifier.libraryItemInput(
 }
 
 @Composable
-internal fun LibraryItemIcon(folder: Boolean, size: Int, modifier: Modifier = Modifier) {
-    val icon = if (folder) R.drawable.inkask_ic_library_folder else R.drawable.inkask_ic_library_document
-    Image(painterResource(icon), contentDescription = null, modifier = modifier.size(size.dp))
+internal fun LibraryItemIcon(folder: Boolean, size: Int, modifier: Modifier = Modifier, cover: Bitmap? = null) {
+    if (cover == null) {
+        val icon = if (folder) R.drawable.inkask_ic_library_folder else R.drawable.inkask_ic_library_document
+        Image(painterResource(icon), contentDescription = null, modifier = modifier.size(size.dp))
+    } else {
+        val longSide = maxOf(cover.width, cover.height).toFloat()
+        val shape = RoundedCornerShape(3.dp)
+        Box(modifier.size(size.dp), contentAlignment = Alignment.Center) {
+            Image(
+                remember(cover) { cover.asImageBitmap() }, contentDescription = null,
+                modifier = Modifier.size(
+                    width = (size.dp * (cover.width / longSide)).coerceAtLeast(6.dp),
+                    height = (size.dp * (cover.height / longSide)).coerceAtLeast(6.dp),
+                ).shadow(1.dp, shape).clip(shape).border(1.dp, Line, shape),
+            )
+        }
+    }
 }
 
 internal fun libraryItemIconSize(folder: Boolean, grid: Boolean): Int = when {
@@ -441,7 +461,7 @@ internal fun LibraryDragPreview(drag: LibraryDragInteraction) {
         alpha = if (settling?.destination == null) 1f - release.value
             else 1f
     }.clearAndSetSemantics {}) {
-        LibraryItemIcon(session.grabbed.folder, session.iconSize)
+        LibraryItemIcon(session.grabbed.folder, session.iconSize, cover = session.cover)
         if (session.items.size > 1) {
             Surface(modifier = Modifier.align(Alignment.BottomEnd), color = Green, shape = CircleShape) {
                 Box(Modifier.defaultMinSize(minWidth = 20.dp, minHeight = 20.dp).padding(horizontal = 5.dp),

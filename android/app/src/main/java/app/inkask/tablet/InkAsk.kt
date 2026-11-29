@@ -1,6 +1,7 @@
 package app.inkask.tablet
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -162,7 +163,8 @@ internal fun InkAsk(workspace: Workspace) {
     }
 
     val libraryStatusInset = if (opened == null) {
-        Modifier.windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility.only(WindowInsetsSides.Top))
+        val statusHeight = with(LocalDensity.current) { WindowInsets.statusBarsIgnoringVisibility.getTop(this).toDp() }
+        Modifier.windowInsetsPadding(WindowInsets(top = statusHeight.coerceAtMost(28.dp)))
     } else Modifier
     Box(Modifier.fillMaxSize().background(Desk).safeDrawingPadding().then(libraryStatusInset).imePadding()) {
         Column(Modifier.fillMaxSize().then(if (drawer && opened == null) Modifier.clearAndSetSemantics {} else Modifier)) {
@@ -174,7 +176,7 @@ internal fun InkAsk(workspace: Workspace) {
             }
             val document = opened
             if (document == null) {
-                LibraryScreen(library, folder, query, { query = it }, { folder = it }, busy, addPdf, importArchive,
+                LibraryScreen(workspace, library, folder, query, { query = it }, { folder = it }, busy, addPdf, importArchive,
                     openSidebar = { drawer = !drawer }, openSettings = { showSettings = true },
                     sample = { act { open(withContext(Dispatchers.IO) { workspace.sample(folder) }); refresh() } },
                     open = { item -> act { open(item) } },
@@ -325,24 +327,29 @@ private fun InkIcon(id: Int, color: Color = LocalContentColor.current, size: Int
 
 @Composable
 private fun LibraryScreen(
-    library: Library, folderId: String?, query: String, search: (String) -> Unit, navigate: (String?) -> Unit,
+    workspace: Workspace, library: Library, folderId: String?, query: String, search: (String) -> Unit, navigate: (String?) -> Unit,
     busy: Boolean, addPdf: () -> Unit, importArchive: () -> Unit, sample: () -> Unit,
     openSidebar: () -> Unit, openSettings: () -> Unit,
     open: (PdfItem) -> Unit, create: (String) -> Unit, rename: (String, String) -> Unit, removeFolder: (String) -> Unit,
     move: (Set<LibraryItem>, String?, () -> Unit) -> Unit, remove: (Set<String>) -> Unit,
 ) {
-    var grid by remember { mutableStateOf(true) }
     var editing by remember { mutableStateOf<Pair<String?, String>?>(null) }
     var selected by remember(folderId, query) { mutableStateOf(setOf<LibraryItem>()) }
     var cut by remember { mutableStateOf(setOf<LibraryItem>()) }
     var anchor by remember(folderId, query) { mutableStateOf<LibraryItem?>(null) }
-    val canvasIcons = grid && query.isBlank()
     val context = LocalContext.current
     val iconPreferences = remember(context) {
         LibraryIconPreferences(context.getSharedPreferences("library-icons", Context.MODE_PRIVATE))
     }
+    var grid by remember(iconPreferences) { mutableStateOf(iconPreferences.gridView()) }
+    val canvasIcons = grid && query.isBlank()
+    fun changeView(asGrid: Boolean) {
+        grid = asGrid
+        iconPreferences.setGridView(asGrid)
+    }
     var snapIcons by remember(folderId, iconPreferences) { mutableStateOf(iconPreferences.snaps(folderId)) }
     var placementMenu by remember(folderId, canvasIcons) { mutableStateOf(false) }
+    var selectionMenu by remember(folderId, query) { mutableStateOf(false) }
     val drag = remember(folderId, query, grid, snapIcons) { LibraryDragInteraction(grid, canvasIcons) }
     val rules = remember(library) { LibraryDropRules(library) }
     val gridState = key(folderId, query, grid) { rememberLazyGridState() }
@@ -494,6 +501,7 @@ private fun LibraryScreen(
     fun entry(ref: LibraryItem, name: String, detail: String, rowIndex: Int, openItem: () -> Unit) {
         val itemSite = LibraryDropSite(LibraryDropKind.Folder, ref.id)
         val source = ref in draggedItems
+        val cover = if (grid && !ref.folder) rememberPdfCover(workspace, ref.id) else null
         DisposableEffect(drag, ref) {
             onDispose {
                 drag.sources.remove(ref)
@@ -502,14 +510,14 @@ private fun LibraryScreen(
         }
         SideEffect {
             val existing = drag.sources[ref]
-            if (existing != null && existing.order != rowIndex) {
-                drag.sources[ref] = existing.copy(order = rowIndex)
+            if (existing != null && (existing.order != rowIndex || existing.cover !== cover)) {
+                drag.sources[ref] = existing.copy(order = rowIndex, cover = cover)
             }
         }
         LibraryTile(
             name, detail, ref.folder, grid, rowIndex % 2 != 0, ref in highlightedSelection, ref in cut, source,
-            draggingTo = ref.folder && dropTarget == itemSite, enabled = !busy,
-            body = Modifier.onGloballyPositioned { drag.sources[ref] = LibraryDragInteraction.Source(ref, it, rowIndex) },
+            draggingTo = ref.folder && dropTarget == itemSite, enabled = !busy, cover = cover,
+            body = Modifier.onGloballyPositioned { drag.sources[ref] = LibraryDragInteraction.Source(ref, it, rowIndex, cover) },
             icon = Modifier.onGloballyPositioned { drag.icons[ref] = it },
             onSelect = { select(ref, additive = true) },
             onClick = { if (selected.isEmpty()) openItem() else select(ref, additive = true) },
@@ -565,64 +573,64 @@ private fun LibraryScreen(
     )
     Box(Modifier.fillMaxSize().onGloballyPositioned { drag.root = it }.then(gestureInput)) {
         Column(Modifier.fillMaxSize().background(Paper)) {
-            Row(
-                Modifier.fillMaxWidth().background(Bar).padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Control("显示资料侧栏", action = openSidebar)
-                val up = LibraryDropSite(LibraryDropKind.Up, folder?.parentId)
-                Box(if (folder == null) Modifier else Modifier.libraryDropSite(drag, up)) {
-                    Control("‹", "返回上一级文件夹", enabled = folder != null && !busy,
-                        active = dropTarget == up) { navigate(folder?.parentId) }
-                }
-                Text(
-                    folder?.name ?: "阅读空间", Modifier.weight(1f).padding(horizontal = 8.dp),
-                    color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                Row(Modifier.background(Desk, ControlShape)) {
-                    Control("图标视图", active = grid) { grid = true }
-                    Control("列表视图", active = !grid) { grid = false }
-                }
-                Control("帮助与设置", action = openSettings)
-            }
-            FlowRow(
-                Modifier.fillMaxWidth().background(Bar).padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
-            ) {
-                LibrarySearch(query, search)
-                Control("新建文件夹", enabled = !busy) { editing = Pair(null, "") }
-                Control("打开 PDF", enabled = !busy, action = addPdf)
-                if (canvasIcons) Box {
-                    Control(if (snapIcons) "吸附网格 ▾" else "自由摆放 ▾", "图标摆放方式", enabled = !busy) {
-                        placementMenu = true
+            LibraryToolbar(
+                folder?.name ?: "阅读空间", query, search,
+                navigation = {
+                    LibraryToolbarButton("显示资料侧栏", R.drawable.inkask_ic_panel_left, action = openSidebar)
+                    if (folder != null) {
+                        val up = LibraryDropSite(LibraryDropKind.Up, folder.parentId)
+                        Box(Modifier.libraryDropSite(drag, up)) {
+                            LibraryToolbarButton("返回上一级文件夹", R.drawable.inkask_ic_chevron_left,
+                                enabled = !busy, active = dropTarget == up) { navigate(folder.parentId) }
+                        }
                     }
+                },
+            ) { compact, narrow ->
+                if (!narrow) Row(Modifier.background(Desk, ControlShape)) {
+                    LibraryToolbarButton("图标视图", R.drawable.inkask_ic_grid, active = grid) { changeView(true) }
+                    LibraryToolbarButton("列表视图", R.drawable.inkask_ic_list, active = !grid) { changeView(false) }
+                }
+                if (canvasIcons || narrow) Box {
+                    LibraryToolbarButton(
+                        if (narrow) "视图选项" else "图标摆放方式", R.drawable.inkask_ic_settings, enabled = !busy,
+                    ) { placementMenu = true }
                     DropdownMenu(
                         expanded = placementMenu, onDismissRequest = { placementMenu = false },
                         shape = ControlShape, containerColor = Paper, tonalElevation = 0.dp,
                     ) {
-                        for (snap in listOf(false, true)) {
-                            DropdownMenuItem(
-                                text = { Text(if (snap) "吸附网格" else "自由摆放") },
-                                trailingIcon = { if (snap == snapIcons) Text("✓", color = Green) },
-                                modifier = Modifier.semantics { this.selected = snap == snapIcons },
-                                onClick = { setPlacementMode(snap) },
+                        if (narrow) {
+                            for (asGrid in listOf(true, false)) DropdownMenuItem(
+                                text = { Text(if (asGrid) "图标视图" else "列表视图") },
+                                trailingIcon = { if (asGrid == grid) Text("✓", color = Green) },
+                                modifier = Modifier.semantics { this.selected = asGrid == grid },
+                                onClick = { placementMenu = false; changeView(asGrid) },
                             )
+                            if (canvasIcons) HorizontalDivider(color = Line)
                         }
+                        if (canvasIcons) for (snap in listOf(false, true)) DropdownMenuItem(
+                            text = { Text(if (snap) "吸附网格" else "自由摆放") },
+                            trailingIcon = { if (snap == snapIcons) Text("✓", color = Green) },
+                            modifier = Modifier.semantics { this.selected = snap == snapIcons },
+                            onClick = { setPlacementMode(snap) },
+                        )
                     }
                 }
-                Control("剪切", enabled = selected.isNotEmpty() && !busy) { cut = selected; clearSelection() }
-                Control("粘贴", enabled = cut.isNotEmpty() && !busy) { moveTo(cut, folderId) }
-                if (selected.isNotEmpty()) {
-                    Control("移动到…", enabled = !busy) { moving = selected }
-                    Control("取消选择", action = ::clearSelection)
+                Spacer(Modifier.width(6.dp))
+                LibraryToolbarButton("新建文件夹", R.drawable.inkask_ic_folder_plus, enabled = !busy) {
+                    editing = Pair(null, "")
                 }
-                val singleFolder = selected.singleOrNull()?.takeIf { it.folder }
-                if (singleFolder != null) Control("文件夹选项") {
-                    folderMenu = library.folders.firstOrNull { it.id == singleFolder.id }
+                LibraryToolbarButton("帮助与设置", R.drawable.inkask_ic_circle_help, action = openSettings)
+                Spacer(Modifier.width(6.dp))
+                if (compact) LibraryToolbarButton("打开 PDF", R.drawable.inkask_ic_plus, enabled = !busy,
+                    accent = true, action = addPdf)
+                else Button(
+                    onClick = addPdf, enabled = !busy, shape = ControlShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    InkIcon(R.drawable.inkask_ic_plus, size = 16)
+                    Spacer(Modifier.width(6.dp))
+                    Text("打开 PDF", maxLines = 1, fontSize = 13.sp)
                 }
-                if (selected.isNotEmpty() && selected.none { it.folder }) Control("删除") { confirmRemove = true }
             }
             HorizontalDivider(color = Line)
             val overContents = dropTarget == contentsSite
@@ -632,11 +640,25 @@ private fun LibraryScreen(
                     .then(if (overContents) Modifier.border(2.dp, Green) else Modifier),
             ) {
                 if (folders.isEmpty() && files.isEmpty()) {
-                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(if (query.isBlank()) "这个文件夹还是空的" else "没有找到匹配的项目", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(14.dp))
-                        OutlinedButton(onClick = importArchive, shape = ControlShape, enabled = !busy) { Text("导入 InkAsk 项目") }
-                        if (library.documents.isEmpty()) Control("先打开示例资料", enabled = !busy, action = sample)
+                    Column(
+                        Modifier.fillMaxSize().padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        InkIcon(if (query.isBlank()) R.drawable.inkask_ic_folder_open else R.drawable.inkask_ic_search,
+                            color = Muted, size = 36)
+                        Text(
+                            if (query.isBlank()) "这个文件夹还是空的" else "没有找到匹配的项目",
+                            color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                        if (query.isNotBlank()) Control("清除搜索") { search("") }
+                        else {
+                            Button(onClick = addPdf, enabled = !busy, shape = ControlShape) { Text("打开 PDF") }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Control("导入 InkAsk 项目", enabled = !busy, action = importArchive)
+                                if (library.documents.isEmpty()) Control("先打开示例资料", enabled = !busy, action = sample)
+                            }
+                        }
                     }
                 } else if (canvasIcons) {
                     iconLayout?.let { layout ->
@@ -706,6 +728,38 @@ private fun LibraryScreen(
                     if (highlightedSelection.isEmpty()) "${order.size} 个项目" else "已选中 ${highlightedSelection.size} 项",
                     Modifier.padding(start = 8.dp), color = Muted, fontSize = 12.sp, maxLines = 1,
                 )
+                if (cut.isNotEmpty()) Control("粘贴", enabled = !busy) { moveTo(cut, folderId) }
+                if (selected.isNotEmpty()) {
+                    Spacer(Modifier.width(4.dp))
+                    LibraryToolbarButton("取消选择", R.drawable.inkask_ic_close, action = ::clearSelection)
+                    Box {
+                        LibraryToolbarButton("选中项目操作", R.drawable.inkask_ic_ellipsis,
+                            enabled = !busy, active = selectionMenu) { selectionMenu = true }
+                        DropdownMenu(
+                            expanded = selectionMenu, onDismissRequest = { selectionMenu = false },
+                            shape = ControlShape, containerColor = Paper, tonalElevation = 0.dp,
+                        ) {
+                            DropdownMenuItem(text = { Text("移动到…") }, onClick = {
+                                selectionMenu = false
+                                moving = selected
+                            })
+                            DropdownMenuItem(text = { Text("剪切") }, onClick = {
+                                selectionMenu = false
+                                cut = selected
+                                clearSelection()
+                            })
+                            val singleFolder = selected.singleOrNull()?.takeIf { it.folder }
+                            if (singleFolder != null) DropdownMenuItem(text = { Text("文件夹选项") }, onClick = {
+                                selectionMenu = false
+                                folderMenu = library.folders.firstOrNull { it.id == singleFolder.id }
+                            })
+                            if (selected.none { it.folder }) DropdownMenuItem(
+                                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                onClick = { selectionMenu = false; confirmRemove = true },
+                            )
+                        }
+                    }
+                }
             }
         }
         Canvas(Modifier.matchParentSize()) {
@@ -755,26 +809,12 @@ private fun LibraryScreen(
         confirmButton = { TextButton(onClick = { remove(selected.filterNot { it.folder }.map { it.id }.toSet()); selected = emptySet(); confirmRemove = false }) { Text("删除") } })
 }
 
-@Composable
-private fun LibrarySearch(query: String, search: (String) -> Unit) {
-    OutlinedTextField(
-        query, search, singleLine = true, textStyle = LocalTextStyle.current.copy(fontSize = 13.sp),
-        placeholder = { Text("搜索资料与文件夹", fontSize = 13.sp, maxLines = 1) },
-        leadingIcon = { InkIcon(R.drawable.inkask_ic_search, color = Muted) },
-        shape = ControlShape, modifier = Modifier.width(204.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = Paper, unfocusedContainerColor = Paper,
-            unfocusedBorderColor = Line,
-        ),
-    )
-}
-
 private val LibraryDetailWidth = 112.dp
 
 @Composable
 private fun LibraryTile(
     name: String, details: String, folder: Boolean, grid: Boolean, striped: Boolean, selected: Boolean, cut: Boolean,
-    dragging: Boolean, draggingTo: Boolean, enabled: Boolean,
+    dragging: Boolean, draggingTo: Boolean, enabled: Boolean, cover: Bitmap?,
     body: Modifier, icon: Modifier, onClick: () -> Unit, onSelect: () -> Unit,
 ) {
     val highlighted = selected || draggingTo
@@ -807,7 +847,7 @@ private fun LibraryTile(
                         .then(if (draggingTo) Modifier.border(1.dp, Green, selectionShape) else Modifier),
                     contentAlignment = Alignment.Center,
                 ) {
-                    LibraryItemIcon(folder, libraryItemIconSize(folder, grid), icon)
+                    LibraryItemIcon(folder, libraryItemIconSize(folder, grid), icon, cover)
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
