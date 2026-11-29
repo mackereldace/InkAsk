@@ -11,7 +11,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,7 +19,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -574,7 +572,7 @@ private fun LibraryScreen(
     Box(Modifier.fillMaxSize().onGloballyPositioned { drag.root = it }.then(gestureInput)) {
         Column(Modifier.fillMaxSize().background(Paper)) {
             LibraryToolbar(
-                folder?.name ?: "阅读空间", query, search,
+                query, search, location = { LibraryBreadcrumbs(trail, drag, dropTarget, busy, navigate) },
                 navigation = {
                     LibraryToolbarButton("显示资料侧栏", R.drawable.inkask_ic_panel_left, action = openSidebar)
                     if (folder != null) {
@@ -705,29 +703,14 @@ private fun LibraryScreen(
             }
             HorizontalDivider(color = Line)
             Row(
-                Modifier.fillMaxWidth().background(Bar).padding(start = 8.dp, end = 12.dp),
+                Modifier.fillMaxWidth().background(Paper).heightIn(min = 44.dp).padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    Modifier.weight(1f).horizontalScroll(rememberScrollState(), reverseScrolling = true),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val rootSite = LibraryDropSite(LibraryDropKind.Path, null)
-                    Box(Modifier.libraryDropSite(drag, rootSite)) {
-                        Control("阅读空间", active = dropTarget == rootSite, enabled = !busy) { navigate(null) }
-                    }
-                    trail.forEach { item ->
-                        InkIcon(R.drawable.inkask_ic_chevron_right, color = Muted, size = 12)
-                        val site = LibraryDropSite(LibraryDropKind.Path, item.id)
-                        Box(Modifier.widthIn(max = 220.dp).libraryDropSite(drag, site)) {
-                            Control(item.name, active = dropTarget == site, enabled = !busy) { navigate(item.id) }
-                        }
-                    }
-                }
                 Text(
                     if (highlightedSelection.isEmpty()) "${order.size} 个项目" else "已选中 ${highlightedSelection.size} 项",
-                    Modifier.padding(start = 8.dp), color = Muted, fontSize = 12.sp, maxLines = 1,
+                    color = Muted, fontSize = 12.sp, maxLines = 1,
                 )
+                Spacer(Modifier.weight(1f))
                 if (cut.isNotEmpty()) Control("粘贴", enabled = !busy) { moveTo(cut, folderId) }
                 if (selected.isNotEmpty()) {
                     Spacer(Modifier.width(4.dp))
