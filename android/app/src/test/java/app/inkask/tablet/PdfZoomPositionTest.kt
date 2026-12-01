@@ -26,4 +26,17 @@ class PdfZoomPositionTest {
         assertEquals(horizontalPadding, position.padding)
         assertEquals(460, position.padding.leading - position.offset)
     }
+
+    @Test fun smallPaperCanMoveOffCenterButKeepsAnEdgeVisible() {
+        assertEquals(530f, pdfCrossPanLimit(1_000, 120f, 72f), .001f)
+        val limit = pdfCrossPanLimit(1_000, 300f, 72f)
+        assertEquals(578f, limit, .001f)
+        assertEquals(72f, 1_000f - ((1_000f - 300f) / 2f + limit), .001f)
+    }
+
+    @Test fun oversizedPaperAndViewportBothHaveAVisibleOverlapAtTheLimit() {
+        assertEquals(902f, pdfCrossPanLimit(400, 1_548f, 72f), .001f)
+        assertEquals(250f, pdfCrossPanLimit(80, 460f, 72f), .001f)
+        assertEquals(0f, pdfCrossPanLimit(0, 350f, 72f), .001f)
+    }
 }

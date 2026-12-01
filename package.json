@@ -1,10 +1,11 @@
 {
   "name": "inkask-android",
-  "version": "0.4.39",
+  "version": "0.4.40",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "release:android": "python3 scripts/release-android.py"
   },
   "dependencies": {
     "fflate": "0.8.3",

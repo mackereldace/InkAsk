@@ -559,6 +559,7 @@ internal fun ReaderScreen(
         val paperWidth = baseWidth * scale
         val density = LocalDensity.current
         val crossSize = if (horizontal) viewportSize.height else viewportSize.width
+        val visiblePaper = with(density) { 72.dp.toPx() }
         val fitScale = ((width - 44.dp) / baseWidth).coerceIn(.25f, 3f)
         val normalPadding = with(density) {
             if (horizontal) PdfScrollPadding(20.dp.roundToPx(), 20.dp.roundToPx())
@@ -636,7 +637,9 @@ internal fun ReaderScreen(
             scroll.requestScrollToItem(pivot.item, position.offset)
             val extent = (if (horizontal) pivot.size.height else pivot.size.width) * ratio
             val desired = if (horizontal) focus.y - pivot.point.y * ratio else focus.x - pivot.point.x * ratio
-            across = desired - (crossSize - extent) / 2
+            val cross = if (horizontal) view.size.height else view.size.width
+            val limit = pdfCrossPanLimit(cross, extent, visiblePaper)
+            across = (desired - (cross - extent) / 2f).coerceIn(-limit, limit)
             scale = next
         }
         fun zoomFromCenter(target: Float) {
@@ -658,9 +661,13 @@ internal fun ReaderScreen(
             scroll.requestScrollToItem(index)
         }
         fun crossPanLimit(): Float {
-            val size = pageLayouts[scroll.firstVisibleItemIndex + 1]?.coordinates?.size ?: return 0f
-            val extent = if (horizontal) size.height else size.width
-            return ((extent - crossSize) / 2f).coerceAtLeast(0f)
+            val pixels = with(density) { paperWidth.roundToPx() }.toFloat()
+            val extent = if (horizontal) {
+                val dimensions = pageLayouts[scroll.firstVisibleItemIndex + 1]?.size ?: PageSize(595, 842)
+                val oriented = dimensions.rotated(rotation)
+                pixels * oriented.height / oriented.width
+            } else pixels
+            return pdfCrossPanLimit(crossSize, extent, visiblePaper)
         }
         SideEffect { paperPixels = with(density) { paperWidth.toPx() } }
         val answerScale = answerPosition?.let { answerScales[it] } ?: 1f
@@ -723,11 +730,11 @@ internal fun ReaderScreen(
                     handles = handles,
                     onZoomStart = ::beginZoom,
                     onZoom = { factor, position -> zoomTo(scale * factor, position) },
-                    canPanAcross = { crossPanLimit() > 0f || across != 0f },
+                    canPanAcross = { crossPanLimit() > 0f },
                     onPanAcross = { delta ->
                         val limit = crossPanLimit()
-                        val previous = across
-                        across = (across + delta).coerceIn(minOf(-limit, across), maxOf(limit, across))
+                        val previous = across.coerceIn(-limit, limit)
+                        across = (previous + delta).coerceIn(-limit, limit)
                         across - previous
                     },
                     onDoubleTap = { position ->
@@ -747,7 +754,7 @@ internal fun ReaderScreen(
                 val item: @Composable (Int) -> Unit = { number ->
                     val highlight = (draggingSelection ?: selection?.range)?.fragments?.firstOrNull { it.page == number } ?: located
                     PdfPageView(pdf, pageImages, number, paperWidth, rotation, noteAnchors[number].orEmpty(), highlight, pageLayouts,
-                        handles, horizontal, across,
+                        handles, horizontal, across, crossSize, visiblePaper,
                         strokes = pageStrokes(number), ink = ink, onNote = ::openNote)
                 }
                 val padding = zoomPadding ?: normalPadding

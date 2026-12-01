@@ -34,7 +34,7 @@ internal data class PageNote(val number: Int, val note: JSONObject, val anchor: 
 internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width: Dp, rotation: Int,
                          notes: List<PageNote>, located: PdfRange?,
                          layouts: MutableMap<Int, PdfPageLayout>, handles: List<PdfHandle>,
-                         horizontal: Boolean, across: Float,
+                         horizontal: Boolean, across: Float, crossSize: Int, visiblePaper: Float,
                          strokes: List<InkStroke>, ink: PdfInkSession, onNote: (String) -> Unit) {
     val frame = images.frame(page, rotation)
     val ready = frame.size != null
@@ -57,7 +57,9 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
     }
 
     Box(Modifier.offset {
-        val offset = across.roundToInt()
+        val extent = (if (horizontal) height else width).roundToPx().toFloat()
+        val limit = pdfCrossPanLimit(crossSize, extent, visiblePaper)
+        val offset = across.coerceIn(-limit, limit).roundToInt()
         if (horizontal) IntOffset(0, offset) else IntOffset(offset, 0)
     }.requiredSize(width, height).background(if (frame.bitmap == null) Bar else Color.White)
         .onGloballyPositioned {

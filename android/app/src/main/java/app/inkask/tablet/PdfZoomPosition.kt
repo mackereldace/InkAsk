@@ -18,3 +18,9 @@ internal fun pdfZoomPosition(
         .coerceIn(normalPadding.trailing, maxOf(normalPadding.trailing, viewport - leading))
     return PdfZoomPosition(leading - position, PdfScrollPadding(leading, trailing))
 }
+
+internal fun pdfCrossPanLimit(viewport: Int, extent: Float, visiblePixels: Float): Float {
+    if (viewport <= 0 || extent <= 0f) return 0f
+    val overlap = minOf(visiblePixels, viewport * .25f, extent * .25f)
+    return (viewport + extent) / 2f - overlap
+}
