@@ -595,7 +595,7 @@ private fun LibraryScreen(
                     LibraryToolbarButton("图标视图", R.drawable.inkask_ic_grid, active = grid) { changeView(true) }
                     LibraryToolbarButton("列表视图", R.drawable.inkask_ic_list, active = !grid) { changeView(false) }
                 }
-                if (canvasIcons || narrow) Box {
+                Box {
                     LibraryToolbarButton(
                         if (narrow) "视图选项" else "图标摆放方式", R.drawable.inkask_ic_settings, enabled = !busy,
                     ) { placementMenu = true }
@@ -610,9 +610,9 @@ private fun LibraryScreen(
                                 modifier = Modifier.semantics { this.selected = asGrid == grid },
                                 onClick = { placementMenu = false; changeView(asGrid) },
                             )
-                            if (canvasIcons) HorizontalDivider(color = Line)
+                            HorizontalDivider(color = Line)
                         }
-                        if (canvasIcons) for (snap in listOf(false, true)) DropdownMenuItem(
+                        for (snap in listOf(false, true)) DropdownMenuItem(
                             text = { Text(if (snap) "吸附网格" else "自由摆放") },
                             trailingIcon = { if (snap == snapIcons) Text("✓", color = Green) },
                             modifier = Modifier.semantics { this.selected = snap == snapIcons },
