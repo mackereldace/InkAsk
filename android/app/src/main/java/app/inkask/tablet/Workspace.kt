@@ -2,6 +2,7 @@ package app.inkask.tablet
 
 import android.content.Context
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.PdfDocument
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -283,10 +284,38 @@ internal class Workspace(private val context: Context) {
         }
     }
 
+    fun renamePdf(id: String, name: String) {
+        val filename = pdfName(name)
+        update(id) { project -> project.getJSONObject("document").put("name", filename) }
+    }
+
+    @Synchronized
+    fun createBlankPdf(name: String, folder: String?): PdfItem {
+        val filename = pdfName(name)
+        val bytes = ByteArrayOutputStream()
+        val pdf = PdfDocument()
+        try {
+            val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+            page.canvas.drawColor(android.graphics.Color.WHITE)
+            pdf.finishPage(page)
+            pdf.writeTo(bytes)
+        } finally {
+            pdf.close()
+        }
+        return bytes.toByteArray().inputStream().use { addPdf(filename, it, folder) }
+    }
+
     @Synchronized
     fun sample(folder: String?): PdfItem {
         library().documents.firstOrNull { it.id == "inkask-sample" }?.let { return it }
         return context.assets.open("sample.pdf").use { addPdf("理解导数 · InkAsk 示例.pdf", it, folder, "inkask-sample") }
+    }
+
+    private fun pdfName(name: String): String {
+        val input = name.trim()
+        val base = (if (input.endsWith(".pdf", ignoreCase = true)) input.dropLast(4) else input).trim().take(236)
+        require(base.isNotEmpty() && base.none { it.isISOControl() || it == '/' || it == '\\' }) { "请输入有效的 PDF 名称。" }
+        return "$base.pdf"
     }
 
     @Synchronized

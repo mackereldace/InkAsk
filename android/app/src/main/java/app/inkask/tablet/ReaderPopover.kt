@@ -26,6 +26,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -146,4 +147,26 @@ internal fun ReaderToolTile(
     label: String, icon: Int, modifier: Modifier = Modifier, description: String? = null, action: () -> Unit,
 ) {
     ReaderToolAction(label, icon, modifier.clip(ToolControlShape).background(Bar), description = description, action = action)
+}
+
+@Composable
+internal fun ReaderInkOptions(tool: PdfInkTool, select: (PdfInkTool) -> Unit) {
+    Text("手写笔", Modifier.padding(start = 7.dp, top = 7.dp, bottom = 3.dp),
+        color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    Row(Modifier.fillMaxWidth().padding(bottom = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (option in PdfInkTool.entries) {
+            val active = option == tool
+            Row(
+                Modifier.weight(1f).heightIn(min = 48.dp).clip(ToolControlShape)
+                    .background(if (active) PaleGreen else Bar)
+                    .clickable(role = Role.Button) { select(option) }
+                    .semantics { contentDescription = "手写笔${option.title}"; selected = active },
+                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(painterResource(option.icon), null, Modifier.size(15.dp), tint = if (active) Green else Muted)
+                Text(option.title, color = Ink, fontSize = 12.sp, maxLines = 1)
+            }
+        }
+    }
 }

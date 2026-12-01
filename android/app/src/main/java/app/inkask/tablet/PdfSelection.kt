@@ -82,6 +82,7 @@ internal fun PdfSelection.handles(): List<PdfHandle> {
 
 internal data class PdfPageLayout(
     val coordinates: LayoutCoordinates, val size: PageSize, val rotation: Int, val links: List<PdfPageLink>,
+    val ready: Boolean,
 ) {
     fun linkAt(point: Point): PdfPageLink? = links.firstOrNull { link ->
         link.bounds.any { it.contains(point.x.toFloat(), point.y.toFloat()) }
@@ -227,6 +228,7 @@ internal fun Modifier.pdfSelectionGestures(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     fling?.cancel()
+                    if (down.isConsumed) return@awaitEachGesture
                     val fixed = if (textMode) handleStart(down.position) else null
                     val touched = endpoint(down.position, insidePage = true)
                     var event: PointerEvent = currentEvent
@@ -235,6 +237,7 @@ internal fun Modifier.pdfSelectionGestures(
                         val didEnd = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                             while (true) {
                                 event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.inkClaimed()) break
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (event.pointerCount() != 1 || change == null) break
                                 val delta = change.position - down.position
@@ -248,6 +251,7 @@ internal fun Modifier.pdfSelectionGestures(
                             }
                             true
                         } == true
+                        if (event.inkClaimed()) return@awaitEachGesture
                         if (didEnd || touched == null) {
                             if (event.pointerCount() == 0) {
                                 val up = event.changes.firstOrNull { it.id == down.id }
@@ -285,6 +289,7 @@ internal fun Modifier.pdfSelectionGestures(
                                 VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
                             }
                             while (event.pointerCount() > 0) {
+                                if (event.inkClaimed()) return@awaitEachGesture
                                 if (event.pointerCount() >= 2) {
                                     followReaderPinch(event, ::startZoom, ::transform)
                                     break
@@ -359,6 +364,7 @@ internal fun Modifier.pdfSelectionGestures(
                         // A long press has claimed the gesture. Consume moves before the lazy list sees them.
                         while (true) {
                             event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.inkClaimed()) return@awaitEachGesture
                             if (event.pointerCount() >= 2) break
                             val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
                             pointer = change.position

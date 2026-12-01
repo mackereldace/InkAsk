@@ -27,6 +27,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
@@ -271,7 +272,7 @@ internal fun Modifier.libraryItemInput(
     drag: LibraryDragInteraction,
     enabled: Boolean,
     onMouseClick: (LibraryItem, PointerKeyboardModifiers, Boolean) -> Unit,
-    onHold: (LibraryItem) -> Unit,
+    onContextMenu: (LibraryItem?, Offset) -> Unit,
     onLift: (LibraryDragInteraction.Source, Offset, Boolean) -> Unit,
     onDrag: (Offset) -> Unit,
     onDrop: (Offset, Offset) -> Unit,
@@ -282,7 +283,7 @@ internal fun Modifier.libraryItemInput(
     onBlankTap: () -> Unit,
 ): Modifier {
     val mouseClick by rememberUpdatedState(onMouseClick)
-    val hold by rememberUpdatedState(onHold)
+    val showMenu by rememberUpdatedState(onContextMenu)
     val lift by rememberUpdatedState(onLift)
     val haptics = LocalHapticFeedback.current
     val update by rememberUpdatedState(onDrag)
@@ -300,7 +301,8 @@ internal fun Modifier.libraryItemInput(
             val root = drag.root?.takeIf { it.isAttached } ?: return@awaitEachGesture
             val origin = root.localToWindow(down.position)
             val mouse = down.type == PointerType.Mouse
-            if (mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+            val secondary = mouse && currentEvent.buttons.isSecondaryPressed
+            if (mouse && !secondary && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
             val flight = drag.glide
             if (flight != null) {
                 val grabbed = (origin - flight.center).getDistance() <= (flight.session.iconSize.dp * .6f).toPx()
@@ -313,6 +315,11 @@ internal fun Modifier.libraryItemInput(
             val source = drag.sourceAt(origin, flight?.session?.items.orEmpty())
             val marquee = if (source == null) selectionArea()?.takeIf { it.contains(origin) } else null
             if (source == null && marquee == null) return@awaitEachGesture
+            if (secondary) {
+                down.consume()
+                showMenu(source?.item, origin)
+                return@awaitEachGesture
+            }
             val modifiers = currentEvent.keyboardModifiers
             if (mouse && source != null) down.consume()
 
@@ -360,17 +367,17 @@ internal fun Modifier.libraryItemInput(
                         if (moving) {
                             if (marquee != null) previewSelection(libraryMarqueeBounds(origin, point, marquee), modifiers)
                             else drop(point, velocity.release(change.uptimeMillis, point))
+                        } else if (!mouse) {
+                            showMenu(source?.item, origin)
                         } else if (source == null) {
                             clearSelection()
-                        } else if (mouse) {
+                        } else {
                             val interval = change.uptimeMillis - lastMouseClick
                             val double = lastMouseItem == source.item && lastMouseClick != Long.MIN_VALUE && interval in
                                 viewConfiguration.doubleTapMinTimeMillis..viewConfiguration.doubleTapTimeoutMillis
                             lastMouseClick = if (double) Long.MIN_VALUE else change.uptimeMillis
                             lastMouseItem = source.item
                             mouseClick(source.item, modifiers, double)
-                        } else {
-                            hold(source.item)
                         }
                         completed = true
                         return@awaitEachGesture

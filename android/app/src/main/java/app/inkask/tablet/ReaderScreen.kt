@@ -6,6 +6,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -41,6 +43,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -73,6 +77,7 @@ internal fun ReaderScreen(
     islandPosition: ReaderIslandPosition, onMoveIsland: (ReaderIslandPosition) -> Unit,
     openDrawer: () -> Unit, openLibrary: () -> Unit, openSettings: () -> Unit,
     export: (ExportKind) -> Unit, report: (String) -> Unit,
+    inkTool: PdfInkTool, onInkTool: (PdfInkTool) -> Unit,
     sidebar: ReaderSidebarSession,
 ) {
     val scope = rememberCoroutineScope()
@@ -126,6 +131,34 @@ internal fun ReaderScreen(
     var zoomPadding by remember(scroll) { mutableStateOf<PdfScrollPadding?>(null) }
     val pageImages = remember(pdf) { PdfPageImages(pdf) }
     val pageLayouts = remember(pdf) { mutableMapOf<Int, PdfPageLayout>() }
+    val ink = remember(pdf) { PdfInkSession() }
+    val pendingInk = remember(pdf) { mutableStateListOf<PdfInkEdit>() }
+    val inkWrites = remember(pdf) { Mutex() }
+    val inkData = project.optJSONObject("ink")
+    val savedInk = remember(inkData) { inkData.inkPages(pdf.pageCount) }
+    fun pageStrokes(number: Int): List<InkStroke> {
+        var strokes = savedInk[number].orEmpty()
+        for (edit in pendingInk) if (edit.page == number) strokes = strokes.afterInkEdit(edit)
+        return strokes
+    }
+    fun saveInk(edit: PdfInkEdit) {
+        pendingInk.add(edit)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                withContext(NonCancellable) {
+                    inkWrites.withLock {
+                        val saved = withContext(Dispatchers.IO) {
+                            workspace.update(doc.item.id) { it.applyInkEdit(edit) }
+                        }
+                        publishProject(saved)
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { report("无法保存手写笔迹。") }
+            finally { pendingInk.remove(edit) }
+        }
+    }
+
     val notes = project.optJSONArray("notes").objects()
     val focused = notes.firstOrNull { it.optString("id") == noteId }
     val answers = focused?.answerMessages().orEmpty()
@@ -676,7 +709,16 @@ internal fun ReaderScreen(
                 }.groupBy { it.anchor.getInt("page") }
                 val handles = selection?.range?.takeIf { it.quote.isNotBlank() }?.handles().orEmpty()
                 val pager = Modifier.fillMaxWidth().weight(1f).clipToBounds()
-                    .onGloballyPositioned { viewportCoordinates = it }.onSizeChanged { viewportSize = it }.pdfSelectionGestures(
+                    .onGloballyPositioned { viewportCoordinates = it }.onSizeChanged { viewportSize = it }
+                    .pdfInkInput(
+                        ink, inkTool, pageLayouts, { viewportCoordinates }, { number -> pageStrokes(number) },
+                        onBegin = {
+                            selection = null
+                            scroll.stopScroll(MutatePriority.UserInput)
+                        },
+                        onCommit = { edit -> saveInk(edit) },
+                    )
+                    .pdfSelectionGestures(
                     pdf, scroll, horizontal, selectionMode, pageLayouts, pages,
                     handles = handles,
                     onZoomStart = ::beginZoom,
@@ -706,7 +748,7 @@ internal fun ReaderScreen(
                     val highlight = (draggingSelection ?: selection?.range)?.fragments?.firstOrNull { it.page == number } ?: located
                     PdfPageView(pdf, pageImages, number, paperWidth, rotation, noteAnchors[number].orEmpty(), highlight, pageLayouts,
                         handles, horizontal, across,
-                        onNote = ::openNote)
+                        strokes = pageStrokes(number), ink = ink, onNote = ::openNote)
                 }
                 val padding = zoomPadding ?: normalPadding
                 val leading = with(density) { padding.leading.toDp() }
@@ -815,6 +857,7 @@ internal fun ReaderScreen(
                             dismissTools()
                         }
                     }
+                    ReaderInkOptions(inkTool) { tool -> onInkTool(tool); dismissTools() }
                 }
                 if (analyzing != null) {
                     ReaderToolAction("AI 解析 $analysisProgress · 停止", R.drawable.inkask_ic_close) {

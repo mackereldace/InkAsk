@@ -93,6 +93,14 @@ internal fun InkAsk(workspace: Workspace) {
     var showSettings by remember { mutableStateOf(false) }
     var profile by remember { mutableStateOf(model.active()) }
     val readerLayout = remember(context) { context.getSharedPreferences("reader-layout", Context.MODE_PRIVATE) }
+    var inkTool by remember(readerLayout) {
+        val saved = readerLayout.getString("ink-tool", null)
+        mutableStateOf(PdfInkTool.entries.firstOrNull { it.name == saved } ?: PdfInkTool.Pen)
+    }
+    val changeInkTool: (PdfInkTool) -> Unit = { tool ->
+        inkTool = tool
+        readerLayout.edit().putString("ink-tool", tool.name).apply()
+    }
     var islandPosition by remember(readerLayout) {
         val edge = ReaderIslandEdge.entries.firstOrNull { it.name == readerLayout.getString("island-edge", null) }
             ?: ReaderIslandEdge.Bottom
@@ -183,6 +191,12 @@ internal fun InkAsk(workspace: Workspace) {
                     open = { item -> act { open(item) } },
                     create = { name -> act { withContext(Dispatchers.IO) { workspace.createFolder(name, folder) }; refresh() } },
                     rename = { id, name -> act { withContext(Dispatchers.IO) { workspace.renameFolder(id, name) }; refresh() } },
+                    createPdf = { name -> act {
+                        val item = withContext(Dispatchers.IO) { workspace.createBlankPdf(name, folder) }
+                        refresh()
+                        open(item)
+                    } },
+                    renamePdf = { id, name -> act { withContext(Dispatchers.IO) { workspace.renamePdf(id, name) }; refresh() } },
                     removeFolder = { id -> act { withContext(Dispatchers.IO) { workspace.removeFolder(id) }; refresh() } },
                     move = { items, target, success -> act {
                         library = withContext(Dispatchers.IO) { workspace.moveItems(library, items, target) }
@@ -212,6 +226,7 @@ internal fun InkAsk(workspace: Workspace) {
                             export.launch(document.item.name.substringBeforeLast('.') + kind.suffix)
                         },
                         report = { trouble = it },
+                        inkTool = inkTool, onInkTool = changeInkTool,
                         sidebar = readerSidebar,
                     )
                 }
@@ -328,9 +343,11 @@ private fun LibraryScreen(
     busy: Boolean, addPdf: () -> Unit, importArchive: () -> Unit, sample: () -> Unit,
     openSidebar: () -> Unit,
     open: (PdfItem) -> Unit, create: (String) -> Unit, rename: (String, String) -> Unit, removeFolder: (String) -> Unit,
+    createPdf: (String) -> Unit, renamePdf: (String, String) -> Unit,
     move: (Set<LibraryItem>, String?, () -> Unit) -> Unit, remove: (Set<String>) -> Unit,
 ) {
-    var editing by remember { mutableStateOf<Pair<String?, String>?>(null) }
+    var editing by remember { mutableStateOf<LibraryNameEdit?>(null) }
+    var contextTarget by remember(folderId, query) { mutableStateOf<LibraryContextTarget?>(null) }
     var selected by remember(folderId, query) { mutableStateOf(setOf<LibraryItem>()) }
     var cut by remember { mutableStateOf(setOf<LibraryItem>()) }
     var anchor by remember(folderId, query) { mutableStateOf<LibraryItem?>(null) }
@@ -372,7 +389,7 @@ private fun LibraryScreen(
     val contentsSite = LibraryDropSite(LibraryDropKind.Contents, folderId)
     var folderMenu by remember { mutableStateOf<Folder?>(null) }
     var moving by remember { mutableStateOf(setOf<LibraryItem>()) }
-    var confirmRemove by remember { mutableStateOf(false) }
+    var removing by remember { mutableStateOf(setOf<LibraryItem>()) }
     val folder = library.folders.firstOrNull { it.id == folderId }
     val term = query.trim()
     val folders = remember(library.folders, folderId, term) {
@@ -525,12 +542,17 @@ private fun LibraryScreen(
             body = Modifier.onGloballyPositioned { drag.sources[ref] = LibraryDragInteraction.Source(ref, it, it.boundsInWindow(), rowIndex, cover) },
             icon = Modifier.onGloballyPositioned { drag.icons[ref] = it },
             onSelect = { select(ref, additive = true) },
+            onOptions = {
+                val position = drag.sources[ref]?.bounds?.center ?: return@LibraryTile
+                val root = drag.root?.takeIf { it.isAttached } ?: return@LibraryTile
+                contextTarget = LibraryContextTarget(ref, root.windowToLocal(position))
+            },
             onClick = { if (selected.isEmpty()) openItem() else select(ref, additive = true) },
         )
     }
 
     val gestureInput = Modifier.libraryItemInput(
-        drag, !busy,
+        drag, !busy && contextTarget == null,
         onMouseClick = { ref, modifiers, double ->
             val additive = modifiers.isCtrlPressed || modifiers.isMetaPressed
             val range = modifiers.isShiftPressed
@@ -538,7 +560,11 @@ private fun LibraryScreen(
                 if (ref.folder) navigate(ref.id) else library.documents.firstOrNull { it.id == ref.id }?.let(open)
             } else select(ref, additive, range)
         },
-        onHold = { select(it, additive = true) },
+        onContextMenu = { item, position ->
+            drag.root?.takeIf { it.isAttached }?.let { root ->
+                contextTarget = LibraryContextTarget(item, root.windowToLocal(position))
+            }
+        },
         onLift = { source, point, mouse ->
             val items = if (source.item in selected) selected else setOf(source.item)
             drag.lift(items, source.item, point, mouse)
@@ -554,7 +580,7 @@ private fun LibraryScreen(
             drag.finish(point, launch, rules, dropTolerance, ::placement, ::moveTo)
         },
         onCancel = drag::cancel,
-        marqueeArea = { if (order.isEmpty()) null else drag.bounds(contentsSite) },
+        marqueeArea = { drag.bounds(contentsSite) },
         onMarquee = { box, modifiers ->
             val hits = drag.sources.values.asSequence().filter {
                 it.coordinates.isAttached && it.bounds.overlaps(box)
@@ -577,7 +603,8 @@ private fun LibraryScreen(
         onBlankTap = { clearSelection() },
     )
     Box(Modifier.fillMaxSize().onGloballyPositioned { drag.root = it }.then(gestureInput)) {
-        Column(Modifier.fillMaxSize().background(Paper)) {
+        Column(Modifier.fillMaxSize().background(Paper)
+            .then(if (contextTarget != null) Modifier.clearAndSetSemantics {} else Modifier)) {
             LibraryToolbar(
                 query, search, location = { LibraryBreadcrumbs(trail, drag, dropTarget, busy, navigate) },
                 navigation = {
@@ -622,7 +649,7 @@ private fun LibraryScreen(
                 }
                 Spacer(Modifier.width(6.dp))
                 LibraryToolbarButton("新建文件夹", R.drawable.inkask_ic_folder_plus, enabled = !busy) {
-                    editing = Pair(null, "")
+                    editing = LibraryNameEdit(folder = true)
                 }
                 Spacer(Modifier.width(6.dp))
                 if (compact) LibraryToolbarButton("打开 PDF", R.drawable.inkask_ic_plus, enabled = !busy,
@@ -744,7 +771,7 @@ private fun LibraryScreen(
                             })
                             if (selected.none { it.folder }) DropdownMenuItem(
                                 text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                                onClick = { selectionMenu = false; confirmRemove = true },
+                                onClick = { selectionMenu = false; removing = selected },
                             )
                         }
                     }
@@ -758,16 +785,76 @@ private fun LibraryScreen(
             drawRect(Green.copy(alpha = .75f), box.topLeft, box.size, style = Stroke(1.dp.toPx()))
         }
         LibraryDragPreview(drag)
+        contextTarget?.let { target ->
+            val item = target.item
+            val targetFolder = item?.takeIf { it.folder }?.let { ref -> library.folders.firstOrNull { it.id == ref.id } }
+            val targetPdf = item?.takeUnless { it.folder }?.let { ref -> library.documents.firstOrNull { it.id == ref.id } }
+            val targets = if (item != null && item in selected) selected else setOfNotNull(item)
+            val close = { contextTarget = null }
+            LibraryContextMenu(
+                target.position, targetFolder?.name ?: targetPdf?.name ?: folder?.name ?: "阅读空间", close,
+            ) {
+                fun perform(action: () -> Unit) { close(); action() }
+                if (item == null) {
+                    ReaderToolAction("新建文件夹", R.drawable.inkask_ic_folder_plus) {
+                        perform { editing = LibraryNameEdit(folder = true) }
+                    }
+                    ReaderToolAction("新建空白 PDF", R.drawable.inkask_ic_file_text) {
+                        perform { editing = LibraryNameEdit(folder = false, name = "未命名") }
+                    }
+                    ReaderToolAction("打开 PDF", R.drawable.inkask_ic_plus) { perform(addPdf) }
+                    ReaderToolAction("导入 InkAsk 项目", R.drawable.inkask_ic_arrow_down_to_line) { perform(importArchive) }
+                    if (cut.isNotEmpty()) ReaderToolAction("粘贴", R.drawable.inkask_ic_clipboard_paste) {
+                        perform { moveTo(cut, folderId) }
+                    }
+                } else {
+                    if (targets.size == 1) {
+                        ReaderToolAction("打开", R.drawable.inkask_ic_folder_open) {
+                            perform { targetFolder?.let { navigate(it.id) }; targetPdf?.let(open) }
+                        }
+                        ReaderToolAction("重命名", R.drawable.inkask_ic_pen_line) {
+                            perform {
+                                val name = targetFolder?.name ?: targetPdf?.name.orEmpty().substringBeforeLast('.')
+                                editing = LibraryNameEdit(item.folder, item.id, name)
+                            }
+                        }
+                    }
+                    ReaderToolAction(if (item in selected) "取消选取" else "选取", R.drawable.inkask_ic_check) {
+                        perform { select(item, additive = true) }
+                    }
+                    ReaderToolAction("移动到…", R.drawable.inkask_ic_folder_tree) { perform { moving = targets } }
+                    ReaderToolAction("剪切", R.drawable.inkask_ic_scissors) { perform { cut = targets; clearSelection() } }
+                    if (targets.none { it.folder }) ReaderToolAction("删除", R.drawable.inkask_ic_trash) {
+                        perform { removing = targets }
+                    }
+                    if (targets.size == 1 && targetFolder != null) ReaderToolAction("文件夹选项", R.drawable.inkask_ic_settings) {
+                        perform { folderMenu = targetFolder }
+                    }
+                }
+            }
+        }
     }
-    editing?.let { (id, name) ->
-        AlertDialog(onDismissRequest = { editing = null },
-            title = { Text(if (id == null) "新建文件夹" else "重命名") },
-            text = { OutlinedTextField(name, { editing = Pair(id, it) }, singleLine = true, label = { Text("文件夹名称") }) },
+    editing?.let { item ->
+        val title = when {
+            item.id != null -> "重命名"
+            item.folder -> "新建文件夹"
+            else -> "新建空白 PDF"
+        }
+        AlertDialog(onDismissRequest = { editing = null }, title = { Text(title) },
+            text = {
+                OutlinedTextField(item.name, { editing = item.copy(name = it) }, singleLine = true,
+                    label = { Text(if (item.folder) "文件夹名称" else "PDF 名称") })
+            },
             dismissButton = { TextButton(onClick = { editing = null }) { Text("取消") } },
             confirmButton = {
-                TextButton(enabled = name.isNotBlank(), onClick = { if (id == null) create(name) else rename(id, name); editing = null }) {
-                    Text(if (id == null) "创建" else "保存")
-                }
+                TextButton(enabled = item.name.isNotBlank(), onClick = {
+                    if (item.folder) {
+                        if (item.id == null) create(item.name) else rename(item.id, item.name)
+                    } else {
+                        if (item.id == null) createPdf(item.name) else renamePdf(item.id, item.name)
+                    }
+                    editing = null
+                }) { Text(if (item.id == null) "创建" else "保存") }
             })
     }
     folderMenu?.let { item ->
@@ -776,7 +863,7 @@ private fun LibraryScreen(
                 Control("移动到…") { folderMenu = null; moving = setOf(LibraryItem(item.id, true)) }
                 Text("移除文件夹会把内容移到上一级。")
             } },
-            confirmButton = { TextButton(onClick = { folderMenu = null; editing = Pair(item.id, item.name) }) { Text("重命名") } },
+            confirmButton = { TextButton(onClick = { folderMenu = null; editing = LibraryNameEdit(folder = true, id = item.id, name = item.name) }) { Text("重命名") } },
             dismissButton = { TextButton(onClick = { folderMenu = null; removeFolder(item.id) }) { Text("移除文件夹") } })
     }
     if (moving.isNotEmpty()) {
@@ -792,11 +879,17 @@ private fun LibraryScreen(
                 }
             } }, confirmButton = { TextButton(onClick = { moving = emptySet() }) { Text("取消") } })
     }
-    if (confirmRemove) AlertDialog(onDismissRequest = { confirmRemove = false }, title = { Text("删除所选项目？") },
-        text = { Text("所选 PDF 和本机便签将一起删除。") },
-        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("取消") } },
-        confirmButton = { TextButton(onClick = { remove(selected.filterNot { it.folder }.map { it.id }.toSet()); selected = emptySet(); confirmRemove = false }) { Text("删除") } })
+    if (removing.isNotEmpty()) AlertDialog(onDismissRequest = { removing = emptySet() }, title = { Text("删除所选项目？") },
+        text = { Text("所选 PDF 和它们的本机便签、手写笔迹将一起删除。") },
+        dismissButton = { TextButton(onClick = { removing = emptySet() }) { Text("取消") } },
+        confirmButton = { TextButton(onClick = {
+            remove(removing.map { it.id }.toSet())
+            selected = selected - removing
+            removing = emptySet()
+        }) { Text("删除") } })
 }
+
+private data class LibraryNameEdit(val folder: Boolean, val id: String? = null, val name: String = "")
 
 private val LibraryDetailWidth = 112.dp
 
@@ -804,7 +897,7 @@ private val LibraryDetailWidth = 112.dp
 private fun LibraryTile(
     name: String, details: String, folder: Boolean, grid: Boolean, striped: Boolean, selected: Boolean, cut: Boolean,
     dragging: Boolean, draggingTo: Boolean, enabled: Boolean, cover: Bitmap?,
-    body: Modifier, icon: Modifier, onClick: () -> Unit, onSelect: () -> Unit,
+    body: Modifier, icon: Modifier, onClick: () -> Unit, onSelect: () -> Unit, onOptions: () -> Unit,
 ) {
     val highlighted = selected || draggingTo
     val item = body.semantics {
@@ -812,6 +905,9 @@ private fun LibraryTile(
         if (enabled) {
             customActions = listOf(CustomAccessibilityAction(if (selected) "取消选择" else "选择") {
                 onSelect()
+                true
+            }, CustomAccessibilityAction("显示操作") {
+                onOptions()
                 true
             })
         }

@@ -60,6 +60,7 @@ internal suspend fun AwaitPointerEventScope.followReaderPinch(
     var event: PointerEvent
     do {
         event = awaitPointerEvent(PointerEventPass.Initial)
+        if (event.inkClaimed()) return
         if (event.changes.count { it.pressed && it.previousPressed } >= 2) {
             onZoom(event.calculateZoom(), event.calculateCentroid())
         }

@@ -3,18 +3,18 @@ import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  ArrowDownToLine, BookOpen, ChevronLeft, ChevronRight, CircleHelp, Columns2, Ellipsis, FileText,
+  ArrowDownToLine, BookOpen, ChevronLeft, ChevronRight, Check, CircleHelp, ClipboardPaste, Columns2, Ellipsis, Eraser, FileText,
   Folder, FolderOpen, FolderPlus, FolderTree, GitBranch, Grid2X2, Highlighter, History, List, Maximize2, MessageSquare, Minus, Move, PanelLeft, Plus,
-  RotateCw, Rows2, Scan, Search, Settings2, Sparkles, TextCursor, X,
+  MousePointer2, PenLine, RotateCw, Rows2, Scan, Scissors, Search, Settings2, Sparkles, TextCursor, Trash2, X,
 } from "lucide-react";
 
 const icons = {
   arrow_down_to_line: ArrowDownToLine, book_open: BookOpen, chevron_left: ChevronLeft,
-  chevron_right: ChevronRight, circle_help: CircleHelp, columns: Columns2, ellipsis: Ellipsis, file_text: FileText,
+  chevron_right: ChevronRight, check: Check, circle_help: CircleHelp, clipboard_paste: ClipboardPaste, columns: Columns2, ellipsis: Ellipsis, eraser: Eraser, file_text: FileText,
   folder_open: FolderOpen, folder_plus: FolderPlus, folder_tree: FolderTree, git_branch: GitBranch, library_folder: Folder, library_document: FileText,
   grid: Grid2X2, highlighter: Highlighter, history: History, list: List, maximize: Maximize2, message_square: MessageSquare, minus: Minus, move: Move,
-  panel_left: PanelLeft, plus: Plus, rotate_cw: RotateCw, rows: Rows2, scan: Scan, search: Search,
-  settings: Settings2, sparkles: Sparkles, text_cursor: TextCursor, close: X,
+  mouse_pointer: MousePointer2, panel_left: PanelLeft, pen_line: PenLine, plus: Plus, rotate_cw: RotateCw, rows: Rows2, scan: Scan, scissors: Scissors, search: Search,
+  settings: Settings2, sparkles: Sparkles, text_cursor: TextCursor, trash: Trash2, close: X,
 };
 
 const libraryArtwork: Record<string, { stroke: string; fill: string; width: number }> = {

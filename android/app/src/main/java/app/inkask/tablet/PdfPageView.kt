@@ -35,7 +35,7 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
                          notes: List<PageNote>, located: PdfRange?,
                          layouts: MutableMap<Int, PdfPageLayout>, handles: List<PdfHandle>,
                          horizontal: Boolean, across: Float,
-                         onNote: (String) -> Unit) {
+                         strokes: List<InkStroke>, ink: PdfInkSession, onNote: (String) -> Unit) {
     val frame = images.frame(page, rotation)
     val ready = frame.size != null
     val pageInfo by produceState<PdfPageInfo?>(null, pdf, page, ready) {
@@ -48,7 +48,7 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
     var layout by remember { mutableStateOf<LayoutCoordinates?>(null) }
     SideEffect {
         val coordinates = layout
-        if (coordinates != null && (pageInfo != null || ready)) layouts[page] = PdfPageLayout(coordinates, pageSize, rotation, links)
+        if (coordinates != null && (pageInfo != null || ready)) layouts[page] = PdfPageLayout(coordinates, pageSize, rotation, links, ready)
     }
     DisposableEffect(layouts, page) {
         onDispose {
@@ -62,7 +62,7 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
     }.requiredSize(width, height).background(if (frame.bitmap == null) Bar else Color.White)
         .onGloballyPositioned {
             layout = it
-            layouts[page] = PdfPageLayout(it, pageSize, rotation, links)
+            layouts[page] = PdfPageLayout(it, pageSize, rotation, links, ready)
         }.semantics { contentDescription = "PDF 第 $page 页" }) {
         val bitmap = frame.bitmap
         if (bitmap != null) {
@@ -92,6 +92,7 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
                 drawCircle(Green, 6.dp.toPx(), point)
             }
         }
+        PdfInkLayer(Modifier.fillMaxSize(), page, pageSize, rotation, strokes, ink)
         notes.forEach { item ->
             val box = runCatching { item.anchor.pdfRange(pageSize).boxes.firstOrNull() }.getOrNull()
             if (box != null) {
