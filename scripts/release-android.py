@@ -134,7 +134,7 @@ class GitHub:
             "Accept: " + ("application/octet-stream" if download else "application/vnd.github+json"),
         ]
         args = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-sS",
-                "--connect-timeout", "15", "--max-time", "180", "-H", "@-", "-X", method,
+                "--connect-timeout", "15", "--max-time", "300" if upload else "180", "-H", "@-", "-X", method,
                 "-w", "\n%{http_code}"]
         if method == "GET":
             args += ["--retry", "3", "--retry-delay", "2"]
@@ -156,7 +156,7 @@ class GitHub:
         if download is not None:
             require(code == "200", f"APK download returned HTTP {code}.")
             return None
-        if code == "404":
+        if code == "404" and method in ("GET", "DELETE"):
             return None
         message = json.loads(response) if response else None
         if code not in ("200", "201", "204"):
@@ -242,7 +242,9 @@ def main():
     parser.add_argument("--commit", help="Publish an archived version from a specific source commit on main.")
     parser.add_argument("--apk", type=Path, help="Use an existing signed APK for a backfill.")
     parser.add_argument("--notes-file", type=Path, help="Use this file as the release notes.")
-    parser.add_argument("--verify-only", action="store_true", help="Validate the APK and source locally.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--verify-only", action="store_true", help="Validate the APK and source locally.")
+    modes.add_argument("--verify-source", action="store_true", help="Check the source edition before pushing.")
     parser.add_argument("--output-dir", type=Path, help="Keep a copy of the signed APK in this directory.")
     args = parser.parse_args()
     config = json.loads((ROOT / "scripts/android-release.json").read_text(encoding="utf-8"))
@@ -252,14 +254,17 @@ def main():
             and git("remote", "get-url", "--push", "origin") == origin, "Git origin differs from the release configuration.")
     head = git("rev-parse", "HEAD")
     commit = git("rev-parse", "--verify", (args.commit or "HEAD") + "^{commit}")
-    require(not args.commit or args.apk, "A historical release requires its signed APK.")
+    require(not args.commit or args.apk or args.verify_source, "A historical release requires its signed APK.")
     require(not args.verify_only or args.apk, "Verification requires an existing APK.")
-    if not args.apk:
+    if not args.apk and not args.verify_source:
         require(not git("status", "--porcelain") and git("branch", "--show-current") == "main",
                 "Start a new release from a clean main branch.")
     require(subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", commit, head]).returncode == 0,
             "Release source is outside the main branch history.")
     version, code = check_source(config, commit)
+    if args.verify_source:
+        print(f"{repo} v{version} source verified at {commit}")
+        return
     apk_name = f"InkAsk-{version}-release.apk"
     sdk = android_tools()
     latest = args.commit is None
