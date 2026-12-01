@@ -32,16 +32,14 @@ internal data class LocalStorage(val documents: Int, val notes: Int, val bytes: 
 internal data class QuestionImage(val name: String, val bytes: ByteArray, val source: JSONObject? = null)
 
 internal class Workspace(private val context: Context) {
-    private data class CoverKey(val id: String, val modifiedAt: Long, val length: Long)
-
     val core = SharedReadingCore(context)
     private val root = File(context.filesDir, "inkask-native").apply { mkdirs() }
     private val projects = File(root, "projects").apply { mkdirs() }
     private val index = AtomicFile(File(root, "workspace.json"))
     @OptIn(ExperimentalCoroutinesApi::class)
     private val coverDispatcher = Dispatchers.IO.limitedParallelism(2)
-    private val covers = object : LruCache<CoverKey, Bitmap>(3 * 1024 * 1024) {
-        override fun sizeOf(key: CoverKey, value: Bitmap) = value.allocationByteCount
+    private val covers = object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private val defaultTemplates by lazy {
         JSONObject(context.assets.open("reading-config.json").bufferedReader().use { it.readText() }).getJSONArray("templates")
@@ -118,7 +116,7 @@ internal class Workspace(private val context: Context) {
     }
 
     @Synchronized
-    fun moveItems(items: Set<LibraryItem>, target: String?) {
+    fun moveItems(library: Library, items: Set<LibraryItem>, target: String?): Library {
         val json = read(index)
         val folders = json.optJSONArray("folders").objects().associateBy { it.getString("id") }
         val membership = json.optJSONArray("memberships").objects().associate {
@@ -139,6 +137,10 @@ internal class Workspace(private val context: Context) {
         }
         val records = membership.map { (id, folder) -> JSONObject().put("projectId", id).put("folderId", folder) }
         write(index, json.put("folders", JSONArray(folders.values)).put("memberships", JSONArray(records)).put("version", 1))
+        return library.copy(
+            folders = folders.values.map { Folder(it.getString("id"), it.getString("name"), it.folderParent()) },
+            membership = membership,
+        )
     }
 
     @Synchronized
@@ -154,21 +156,24 @@ internal class Workspace(private val context: Context) {
 
     @Synchronized
     fun remove(ids: Set<String>) {
-        ids.forEach { projectDir(it).deleteRecursively() }
+        ids.forEach { id ->
+            projectDir(id).deleteRecursively()
+            covers.remove(id)
+        }
         move(ids, null)
     }
 
     fun pdfFile(id: String) = File(projectDir(id), "document.pdf")
 
+    fun cachedPdfCover(id: String): Bitmap? = covers.get(id)
+
     suspend fun pdfCover(id: String): Bitmap? = withContext(coverDispatcher) {
         try {
-            val file = pdfFile(id)
-            val key = CoverKey(id, file.lastModified(), file.length())
-            covers.get(key) ?: NativePdf(file).use { pdf ->
+            cachedPdfCover(id) ?: NativePdf(pdfFile(id)).use { pdf ->
                 val page = pdf.size(1)
                 val width = (144L * page.width / maxOf(page.width, page.height)).toInt().coerceAtLeast(1)
                 pdf.render(1, width, 0)
-            }.also { covers.put(key, it) }
+            }.also { covers.put(id, it) }
         } catch (_: Exception) {
             null
         }

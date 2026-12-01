@@ -13,6 +13,7 @@ import android.graphics.pdf.content.PdfPageTextContent
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.ext.SdkExtensions
+import android.util.LruCache
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
@@ -27,6 +28,7 @@ internal data class PageSize(val width: Int, val height: Int) {
 
 internal data class PdfPageLink(val targetPage: Int, val bounds: List<RectF>)
 internal data class PdfPageInfo(val size: PageSize, val links: List<PdfPageLink>)
+internal data class PdfPreview(val size: PageSize, val bitmap: Bitmap)
 
 internal data class PdfRange(val page: Int, val quote: String, val boxes: List<RectF>) {
     fun anchor(size: PageSize): JSONObject = JSONObject().put("page", page).put("quote", quote)
@@ -41,6 +43,7 @@ internal class NativePdf(private val file: File) : Closeable {
     private val renderer: PdfRenderer = openReader()
     private var previousAndroidRenderer: PdfRendererPreV? = null
     private var closed = false
+    private val pageInfos = LruCache<Int, PdfPageInfo>(256)
     val pageCount: Int = renderer.pageCount
     val canSelectText = Build.VERSION.SDK_INT >= 35 || SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13
 
@@ -48,7 +51,9 @@ internal class NativePdf(private val file: File) : Closeable {
     fun size(page: Int): PageSize = renderer.openPage(page - 1).use { PageSize(it.width, it.height) }
 
     @Synchronized
-    fun pageInfo(page: Int): PdfPageInfo = renderer.openPage(page - 1).use { source ->
+    fun pageInfo(page: Int): PdfPageInfo = pageInfos.get(page) ?: readPageInfo(page).also { pageInfos.put(page, it) }
+
+    private fun readPageInfo(page: Int): PdfPageInfo = renderer.openPage(page - 1).use { source ->
         val size = PageSize(source.width, source.height)
         val links = try {
             val targets = when {
@@ -69,24 +74,35 @@ internal class NativePdf(private val file: File) : Closeable {
 
     @Synchronized
     fun render(page: Int, pixelWidth: Int, rotation: Int): Bitmap =
-        renderer.openPage(page - 1).use { source ->
-            val size = PageSize(source.width, source.height).rotated(rotation)
-            val aspect = size.height.toDouble() / size.width
-            val width = minOf(pixelWidth.coerceAtLeast(1), 4096, (4096 / aspect).toInt().coerceAtLeast(1),
-                sqrt(6_000_000 / aspect).toInt().coerceAtLeast(1))
-            val height = ceil(width * aspect).toInt().coerceIn(1, 4096)
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            try {
-                bitmap.eraseColor(Color.WHITE)
-                val matrix = rotationMatrix(PageSize(source.width, source.height), rotation)
-                matrix.postScale(width.toFloat() / size.width, height.toFloat() / size.height)
-                source.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                bitmap
-            } catch (error: Exception) {
-                bitmap.recycle()
-                throw error
-            }
+        renderer.openPage(page - 1).use { source -> renderPage(source, pixelWidth, rotation) }
+
+    @Synchronized
+    fun preview(page: Int, rotation: Int): PdfPreview = renderer.openPage(page - 1).use { source ->
+        val size = PageSize(source.width, source.height)
+        val rotated = size.rotated(rotation)
+        val width = (480L * rotated.width / maxOf(rotated.width, rotated.height)).toInt().coerceAtLeast(1)
+        PdfPreview(size, renderPage(source, width, rotation))
+    }
+
+    private fun renderPage(source: PdfRenderer.Page, pixelWidth: Int, rotation: Int): Bitmap {
+        val original = PageSize(source.width, source.height)
+        val size = original.rotated(rotation)
+        val aspect = size.height.toDouble() / size.width
+        val width = minOf(pixelWidth.coerceAtLeast(1), 4096, (4096 / aspect).toInt().coerceAtLeast(1),
+            sqrt(6_000_000 / aspect).toInt().coerceAtLeast(1))
+        val height = ceil(width * aspect).toInt().coerceIn(1, 4096)
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            bitmap.eraseColor(Color.WHITE)
+            val matrix = rotationMatrix(original, rotation)
+            matrix.postScale(width.toFloat() / size.width, height.toFloat() / size.height)
+            source.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
+        } catch (error: Exception) {
+            bitmap.recycle()
+            throw error
         }
+    }
 
     @Synchronized
     fun select(page: Int, first: Point?, last: Point?): PdfRange? {

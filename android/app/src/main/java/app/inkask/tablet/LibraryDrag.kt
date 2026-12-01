@@ -109,7 +109,9 @@ internal fun libraryMarqueeBounds(origin: Offset, point: Offset, viewport: Rect)
 }
 
 internal class LibraryDragInteraction(private val grid: Boolean, private val canvasPlacement: Boolean) {
-    data class Source(val item: LibraryItem, val coordinates: LayoutCoordinates, val order: Int, val cover: Bitmap?)
+    data class Source(
+        val item: LibraryItem, val coordinates: LayoutCoordinates, val bounds: Rect, val order: Int, val cover: Bitmap?,
+    )
 
     data class Session(
         val id: Int, val items: Set<LibraryItem>, val grabbed: LibraryItem, val point: Offset,
@@ -150,14 +152,15 @@ internal class LibraryDragInteraction(private val grid: Boolean, private val can
     fun sourceAt(point: Offset, excluding: Set<LibraryItem> = emptySet()): Source? =
         sources.values.asSequence().filter { source ->
             source.item !in excluding && source.coordinates.isAttached &&
-                source.coordinates.boundsInWindow().contains(point)
+                source.bounds.contains(point)
         }.maxByOrNull { it.order }
 
     fun bounds(site: LibraryDropSite): Rect? {
-        val coordinates = if (site.kind == LibraryDropKind.Folder) {
-            sources[LibraryItem(requireNotNull(site.folderId), true)]?.coordinates
-        } else coordinates[site]
-        return coordinates?.takeIf { it.isAttached }?.boundsInWindow()
+        if (site.kind == LibraryDropKind.Folder) {
+            return sources[LibraryItem(requireNotNull(site.folderId), true)]
+                ?.takeIf { it.coordinates.isAttached }?.bounds
+        }
+        return coordinates[site]?.takeIf { it.isAttached }?.boundsInWindow()
     }
 
     private fun iconCenter(item: LibraryItem): Offset? =
@@ -417,11 +420,18 @@ internal fun libraryItemIconSize(folder: Boolean, grid: Boolean): Int = when {
     else -> 52
 }
 
+private data class DraggedIcon(val id: Int, val folder: Boolean, val size: Int, val count: Int, val cover: Bitmap?)
+
 @Composable
 internal fun LibraryDragPreview(drag: LibraryDragInteraction) {
     val settling = drag.settling
     val flight = drag.glide
-    val session = drag.active ?: return
+    val dragged by remember(drag) {
+        derivedStateOf {
+            drag.active?.let { DraggedIcon(it.id, it.grabbed.folder, it.iconSize, it.items.size, it.cover) }
+        }
+    }
+    val icon = dragged ?: return
     val stopSpeed = with(LocalDensity.current) { IslandFlingStopSpeed.toPx() }
     LaunchedEffect(flight) {
         flight ?: return@LaunchedEffect
@@ -439,19 +449,20 @@ internal fun LibraryDragPreview(drag: LibraryDragInteraction) {
         }
         drag.finishGlide(flight)
     }
-    val lift = remember(session.id) { Animatable(0f) }
+    val lift = remember(icon.id) { Animatable(0f) }
     val release = remember(settling) { Animatable(0f) }
-    LaunchedEffect(session.id, settling) {
+    LaunchedEffect(icon.id, settling) {
         if (settling == null) lift.animateTo(1f, tween(110, easing = LinearOutSlowInEasing))
         else {
             release.animateTo(1f, tween(135, easing = LinearOutSlowInEasing))
             drag.finishSettling(settling)
         }
     }
-    val iconSize = session.iconSize.dp
-    val previewSize = if (session.items.size == 1) iconSize else iconSize + 12.dp
+    val iconSize = icon.size.dp
+    val previewSize = if (icon.count == 1) iconSize else iconSize + 12.dp
     Box(Modifier.absoluteOffset {
         val root = drag.root?.takeIf { it.isAttached } ?: return@absoluteOffset IntOffset.Zero
+        val session = drag.active?.takeIf { it.id == icon.id } ?: return@absoluteOffset IntOffset.Zero
         val lifted = if (session.moving) session.center else session.origin + (session.center - session.origin) * lift.value
         val end = settling?.destination ?: lifted
         val position = root.windowToLocal(flight?.center ?: lifted + (end - lifted) * release.value)
@@ -461,12 +472,12 @@ internal fun LibraryDragPreview(drag: LibraryDragInteraction) {
         alpha = if (settling?.destination == null) 1f - release.value
             else 1f
     }.clearAndSetSemantics {}) {
-        LibraryItemIcon(session.grabbed.folder, session.iconSize, cover = session.cover)
-        if (session.items.size > 1) {
+        LibraryItemIcon(icon.folder, icon.size, cover = icon.cover)
+        if (icon.count > 1) {
             Surface(modifier = Modifier.align(Alignment.BottomEnd), color = Green, shape = CircleShape) {
                 Box(Modifier.defaultMinSize(minWidth = 20.dp, minHeight = 20.dp).padding(horizontal = 5.dp),
                     contentAlignment = Alignment.Center) {
-                    Text(session.items.size.toString(), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Paper)
+                    Text(icon.count.toString(), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Paper)
                 }
             }
         }

@@ -155,6 +155,9 @@ internal fun InkAsk(workspace: Workspace) {
     }
     val addPdf = { picker.launch(arrayOf("application/pdf")) }
     val importArchive = { picker.launch(arrayOf("application/zip", "application/octet-stream", "application/x-zip-compressed")) }
+    val openSample: () -> Unit = {
+        act { open(withContext(Dispatchers.IO) { workspace.sample(folder) }); refresh() }
+    }
     LaunchedEffect(workspace) { act { refresh() } }
     BackHandler(enabled = drawer || opened != null) {
         if (drawer) drawer = false else showLibrary()
@@ -176,15 +179,13 @@ internal fun InkAsk(workspace: Workspace) {
             }
             if (document == null) {
                 LibraryScreen(workspace, library, folder, query, { query = it }, { folder = it }, busy, addPdf, importArchive,
-                    openSidebar = { drawer = !drawer }, openSettings = { showSettings = true },
-                    sample = { act { open(withContext(Dispatchers.IO) { workspace.sample(folder) }); refresh() } },
+                    openSidebar = { drawer = !drawer }, sample = openSample,
                     open = { item -> act { open(item) } },
                     create = { name -> act { withContext(Dispatchers.IO) { workspace.createFolder(name, folder) }; refresh() } },
                     rename = { id, name -> act { withContext(Dispatchers.IO) { workspace.renameFolder(id, name) }; refresh() } },
                     removeFolder = { id -> act { withContext(Dispatchers.IO) { workspace.removeFolder(id) }; refresh() } },
                     move = { items, target, success -> act {
-                        withContext(Dispatchers.IO) { workspace.moveItems(items, target) }
-                        refresh()
+                        library = withContext(Dispatchers.IO) { workspace.moveItems(library, items, target) }
                         success()
                     } },
                     remove = { ids -> act { withContext(Dispatchers.IO) { workspace.remove(ids) }; refresh() } },
@@ -217,10 +218,9 @@ internal fun InkAsk(workspace: Workspace) {
             }
         }
         if (document == null) LibrarySidebar(
-            drawer, library, folder, null, query, { query = it }, busy, onDismiss = { drawer = false },
-            onFolder = { target -> query = ""; showLibrary(target) },
-            onDocument = { item -> act { open(item); folder = library.membership[item.id]; query = "" } },
-            openPdf = addPdf, importArchive = importArchive,
+            drawer, busy, modelConfigured = profile != null, onDismiss = { drawer = false },
+            onHome = { query = ""; showLibrary(null) },
+            openPdf = addPdf, importArchive = importArchive, openSample = openSample,
             openSettings = { showSettings = true; drawer = false },
         ) else ReaderSidebar(
             drawer, library, document.item.id, readerHistory, busy, workspace, onDismiss = { drawer = false },
@@ -326,7 +326,7 @@ private fun InkIcon(id: Int, color: Color = LocalContentColor.current, size: Int
 private fun LibraryScreen(
     workspace: Workspace, library: Library, folderId: String?, query: String, search: (String) -> Unit, navigate: (String?) -> Unit,
     busy: Boolean, addPdf: () -> Unit, importArchive: () -> Unit, sample: () -> Unit,
-    openSidebar: () -> Unit, openSettings: () -> Unit,
+    openSidebar: () -> Unit,
     open: (PdfItem) -> Unit, create: (String) -> Unit, rename: (String, String) -> Unit, removeFolder: (String) -> Unit,
     move: (Set<LibraryItem>, String?, () -> Unit) -> Unit, remove: (Set<String>) -> Unit,
 ) {
@@ -374,11 +374,19 @@ private fun LibraryScreen(
     var moving by remember { mutableStateOf(setOf<LibraryItem>()) }
     var confirmRemove by remember { mutableStateOf(false) }
     val folder = library.folders.firstOrNull { it.id == folderId }
-    val folders = library.folders.filter { if (query.isBlank()) it.parentId == folderId else it.name.contains(query.trim(), true) }
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, Folder::name))
-    val files = library.documents.filter { if (query.isBlank()) library.membership[it.id] == folderId else it.name.contains(query.trim(), true) }
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, PdfItem::name))
-    val order = folders.map { LibraryItem(it.id, true) } + files.map { LibraryItem(it.id, false) }
+    val term = query.trim()
+    val folders = remember(library.folders, folderId, term) {
+        library.folders.filter { if (term.isEmpty()) it.parentId == folderId else it.name.contains(term, true) }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, Folder::name))
+    }
+    val files = remember(library.documents, library.membership, folderId, term) {
+        library.documents.filter {
+            if (term.isEmpty()) library.membership[it.id] == folderId else it.name.contains(term, true)
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, PdfItem::name))
+    }
+    val order = remember(folders, files) {
+        folders.map { LibraryItem(it.id, true) } + files.map { LibraryItem(it.id, false) }
+    }
     val iconLayout = remember(iconWidth, density.fontScale, order, savedIcons, canvasIcons, snapIcons) {
         if (canvasIcons && iconWidth > 0f) LibraryIconLayout(iconWidth, density.fontScale, order, savedIcons, snapIcons)
         else null
@@ -498,7 +506,7 @@ private fun LibraryScreen(
     fun entry(ref: LibraryItem, name: String, detail: String, rowIndex: Int, openItem: () -> Unit) {
         val itemSite = LibraryDropSite(LibraryDropKind.Folder, ref.id)
         val source = ref in draggedItems
-        val cover = if (grid && !ref.folder) rememberPdfCover(workspace, ref.id) else null
+        val cover = if (grid && !ref.folder) rememberPdfCover(workspace, ref.id, load = !dragMoving) else null
         DisposableEffect(drag, ref) {
             onDispose {
                 drag.sources.remove(ref)
@@ -514,7 +522,7 @@ private fun LibraryScreen(
         LibraryTile(
             name, detail, ref.folder, grid, rowIndex % 2 != 0, ref in highlightedSelection, ref in cut, source,
             draggingTo = ref.folder && dropTarget == itemSite, enabled = !busy, cover = cover,
-            body = Modifier.onGloballyPositioned { drag.sources[ref] = LibraryDragInteraction.Source(ref, it, rowIndex, cover) },
+            body = Modifier.onGloballyPositioned { drag.sources[ref] = LibraryDragInteraction.Source(ref, it, it.boundsInWindow(), rowIndex, cover) },
             icon = Modifier.onGloballyPositioned { drag.icons[ref] = it },
             onSelect = { select(ref, additive = true) },
             onClick = { if (selected.isEmpty()) openItem() else select(ref, additive = true) },
@@ -549,7 +557,7 @@ private fun LibraryScreen(
         marqueeArea = { if (order.isEmpty()) null else drag.bounds(contentsSite) },
         onMarquee = { box, modifiers ->
             val hits = drag.sources.values.asSequence().filter {
-                it.coordinates.isAttached && it.coordinates.boundsInWindow().overlaps(box)
+                it.coordinates.isAttached && it.bounds.overlaps(box)
             }.map { it.item }.toSet()
             marquee = box
             selectionPreview = when {
@@ -616,7 +624,6 @@ private fun LibraryScreen(
                 LibraryToolbarButton("新建文件夹", R.drawable.inkask_ic_folder_plus, enabled = !busy) {
                     editing = Pair(null, "")
                 }
-                LibraryToolbarButton("帮助与设置", R.drawable.inkask_ic_circle_help, action = openSettings)
                 Spacer(Modifier.width(6.dp))
                 if (compact) LibraryToolbarButton("打开 PDF", R.drawable.inkask_ic_plus, enabled = !busy,
                     accent = true, action = addPdf)

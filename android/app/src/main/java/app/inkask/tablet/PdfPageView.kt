@@ -17,7 +17,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -25,7 +24,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -33,31 +31,24 @@ import kotlin.math.roundToInt
 internal data class PageNote(val number: Int, val note: JSONObject, val anchor: JSONObject)
 
 @Composable
-internal fun PdfPageView(pdf: NativePdf, page: Int, width: Dp, rotation: Int,
+internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width: Dp, rotation: Int,
                          notes: List<PageNote>, located: PdfRange?,
                          layouts: MutableMap<Int, PdfPageLayout>, handles: List<PdfHandle>,
                          horizontal: Boolean, across: Float,
-                         onNote: (String) -> Unit, report: (String) -> Unit) {
-    val pageInfo by produceState<PdfPageInfo?>(null, pdf, page) {
-        value = runCatching { withContext(Dispatchers.IO) { pdf.pageInfo(page) } }.getOrNull()
+                         onNote: (String) -> Unit) {
+    val frame = images.frame(page, rotation)
+    val ready = frame.size != null
+    val pageInfo by produceState<PdfPageInfo?>(null, pdf, page, ready) {
+        if (ready) value = withContext(Dispatchers.IO) { runCatching { pdf.pageInfo(page) }.getOrNull() }
     }
-    val pageSize = pageInfo?.size ?: PageSize(595, 842)
+    val pageSize = pageInfo?.size ?: frame.size ?: PageSize(595, 842)
     val links = pageInfo?.links.orEmpty()
     val rotated = pageSize.rotated(rotation)
     val height = width * (rotated.height.toFloat() / rotated.width)
-    val pixels = with(LocalDensity.current) { width.roundToPx() }
-    val renderWidth = ((pixels + 95) / 96 * 96).coerceAtLeast(1)
-    var pageImage by remember(pdf, page, rotation) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(pdf, page, renderWidth, rotation) {
-        if (pageImage != null) delay(105)
-        try { pageImage = withContext(Dispatchers.IO) { pdf.render(page, renderWidth, rotation) } }
-        catch (error: kotlinx.coroutines.CancellationException) { throw error }
-        catch (_: Exception) { report("第 $page 页无法渲染。") }
-    }
     var layout by remember { mutableStateOf<LayoutCoordinates?>(null) }
     SideEffect {
         val coordinates = layout
-        if (coordinates != null && pageInfo != null) layouts[page] = PdfPageLayout(coordinates, pageSize, rotation, links)
+        if (coordinates != null && (pageInfo != null || ready)) layouts[page] = PdfPageLayout(coordinates, pageSize, rotation, links)
     }
     DisposableEffect(layouts, page) {
         onDispose {
@@ -68,12 +59,20 @@ internal fun PdfPageView(pdf: NativePdf, page: Int, width: Dp, rotation: Int,
     Box(Modifier.offset {
         val offset = across.roundToInt()
         if (horizontal) IntOffset(0, offset) else IntOffset(offset, 0)
-    }.requiredSize(width, height).background(Color.White)
+    }.requiredSize(width, height).background(if (frame.bitmap == null) Bar else Color.White)
         .onGloballyPositioned {
             layout = it
             layouts[page] = PdfPageLayout(it, pageSize, rotation, links)
         }.semantics { contentDescription = "PDF 第 $page 页" }) {
-        pageImage?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds) }
+        val bitmap = frame.bitmap
+        if (bitmap != null) {
+            Image(remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        } else {
+            Text(
+                if (frame.failed) "第 $page 页无法渲染" else "第 $page 页 · 正在加载",
+                Modifier.align(Alignment.Center), color = Muted, fontSize = 12.sp,
+            )
+        }
         Canvas(Modifier.fillMaxSize()) {
             val matrix = rotationMatrix(pageSize, rotation)
             matrix.postScale(size.width / rotated.width, size.height / rotated.height)

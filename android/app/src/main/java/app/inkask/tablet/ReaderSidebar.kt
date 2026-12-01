@@ -179,10 +179,14 @@ private fun ColumnScope.SidebarDocuments(
 private val SidebarCoverShape = RoundedCornerShape(4.dp)
 
 @Composable
-internal fun rememberPdfCover(workspace: Workspace, documentId: String): Bitmap? =
-    produceState<Bitmap?>(null, workspace, documentId) {
-        value = workspace.pdfCover(documentId)
-    }.value
+internal fun rememberPdfCover(workspace: Workspace, documentId: String, load: Boolean = true): Bitmap? =
+    key(workspace, documentId) {
+        var cover by remember { mutableStateOf(workspace.cachedPdfCover(documentId)) }
+        LaunchedEffect(load) {
+            if (load && cover == null) cover = workspace.pdfCover(documentId)
+        }
+        cover
+    }
 
 @Composable
 private fun SidebarPdfCover(workspace: Workspace, documentId: String) {

@@ -35,7 +35,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -120,6 +124,7 @@ internal fun ReaderScreen(
     val horizontalState = rememberLazyListState(page - 1)
     val scroll = if (horizontal) horizontalState else verticalState
     var zoomPadding by remember(scroll) { mutableStateOf<PdfScrollPadding?>(null) }
+    val pageImages = remember(pdf) { PdfPageImages(pdf) }
     val pageLayouts = remember(pdf) { mutableMapOf<Int, PdfPageLayout>() }
     val notes = project.optJSONArray("notes").objects()
     val focused = notes.firstOrNull { it.optString("id") == noteId }
@@ -158,27 +163,37 @@ internal fun ReaderScreen(
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { report("无法保存阅读位置。") }
     }
-    LaunchedEffect(page, pdf) {
+    LaunchedEffect(page, pdf, scroll) {
+        snapshotFlow { !scroll.isScrollInProgress }.first { it }
+        delay(120)
         rawText = withContext(Dispatchers.IO) { runCatching { pdf.text(page) }.getOrDefault("") }
     }
     val latestIndexedPages by rememberUpdatedState(pages)
-    LaunchedEffect(pdf) {
+    LaunchedEffect(pdf, scroll) {
         if (!pdf.canSelectText) return@LaunchedEffect
         val remaining = (1..pdf.pageCount).filter { latestIndexedPages[it]?.needsNativePdfIndex() != false }.toMutableSet()
+        if (remaining.isEmpty()) return@LaunchedEffect
         try {
-            while (remaining.isNotEmpty()) {
-                val nearby = priorityPdfPages(pdf.pageCount, listOf(page))
-                val batch = (nearby.asSequence() + remaining.asSequence()).filter { it in remaining }.distinct().take(8).toList()
-                remaining.removeAll(batch.toSet())
-                val known = latestIndexedPages
-                val next = withContext(Dispatchers.IO) {
-                    batch.filter { known[it]?.needsNativePdfIndex() != false }
-                        .mapNotNull { index -> runCatching { pdf.index(index) }.getOrNull() }
+            snapshotFlow { scroll.isScrollInProgress }.collectLatest { moving ->
+                if (moving || remaining.isEmpty()) return@collectLatest
+                delay(300)
+                while (remaining.isNotEmpty()) {
+                    val nearby = priorityPdfPages(pdf.pageCount, listOf(page))
+                    val batch = (nearby.asSequence() + remaining.asSequence())
+                        .filter { it in remaining }.distinct().take(8).toList()
+                    val known = latestIndexedPages
+                    val next = withContext(Dispatchers.IO) {
+                        batch.filter { known[it]?.needsNativePdfIndex() != false }.mapNotNull { index ->
+                            currentCoroutineContext().ensureActive()
+                            runCatching { pdf.index(index) }.getOrNull()
+                        }
+                    }
+                    if (next.isNotEmpty()) publishProject(withContext(Dispatchers.IO) {
+                        workspace.update(doc.item.id) { it.mergeNativePdfIndex(next) }
+                    })
+                    remaining.removeAll(batch.toSet())
+                    delay(50)
                 }
-                if (next.isNotEmpty()) publishProject(withContext(Dispatchers.IO) {
-                    workspace.update(doc.item.id) { it.mergeNativePdfIndex(next) }
-                })
-                delay(20)
             }
         } catch (error: kotlinx.coroutines.CancellationException) { throw error }
         catch (_: Exception) { report("无法保存 PDF 文本索引。") }
@@ -686,11 +701,12 @@ internal fun ReaderScreen(
                     onSelect = { range, position -> selection = QuestionSelection(range, location = position); located = null },
                     report = report,
                 )
+                LoadPdfPageImages(pageImages, scroll, rotation, with(density) { paperWidth.roundToPx() })
                 val item: @Composable (Int) -> Unit = { number ->
                     val highlight = (draggingSelection ?: selection?.range)?.fragments?.firstOrNull { it.page == number } ?: located
-                    PdfPageView(pdf, number, paperWidth, rotation, noteAnchors[number].orEmpty(), highlight, pageLayouts,
+                    PdfPageView(pdf, pageImages, number, paperWidth, rotation, noteAnchors[number].orEmpty(), highlight, pageLayouts,
                         handles, horizontal, across,
-                        onNote = ::openNote, report = report)
+                        onNote = ::openNote)
                 }
                 val padding = zoomPadding ?: normalPadding
                 val leading = with(density) { padding.leading.toDp() }
