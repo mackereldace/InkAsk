@@ -27,7 +27,6 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -766,68 +765,82 @@ internal fun ReaderScreen(
         if (toolsMenu) ReaderPopover(
             toolsAnchor?.translate(-rootPosition), islandPosition.vertical, "阅读工具菜单", dismiss = { toolsMenu = false },
         ) {
-            Text(doc.item.name, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically) {
-                val zoom = answerPosition?.let { answerScale } ?: scale
-                fun changeZoom(amount: Float) {
+            val dismissTools = { toolsMenu = false }
+            val zoom = answerPosition?.let { answerScale } ?: scale
+            ReaderToolsContent(
+                doc.item.name, zoom, isAnswer = answerPosition != null,
+                changeZoom = { amount ->
                     if (answerPosition == null) zoomFromCenter(scale + amount)
                     else answerScales[answerPosition] = (answerScale + amount).coerceIn(.6f, 3f)
-                }
-                ReaderButton(if (answerPosition == null) "缩小" else "缩小回答", R.drawable.inkask_ic_minus) { changeZoom(-.1f) }
-                ReaderButton("重置缩放", label = "${(zoom * 100).roundToInt()}%") {
+                },
+                resetZoom = {
                     if (answerPosition == null) fitPage() else answerScales[answerPosition] = 1f
+                },
+                export = { kind -> dismissTools(); export(kind) },
+                settings = { dismissTools(); openSettings() },
+                library = { dismissTools(); openLibrary() },
+            ) {
+                if (answerPosition == null) {
+                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val direction = if (horizontal) "上下拼接" else "左右拼接"
+                        ReaderToolTile(
+                            direction, if (horizontal) R.drawable.inkask_ic_rows else R.drawable.inkask_ic_columns,
+                            Modifier.weight(1f), description = "切换为$direction",
+                        ) {
+                            across = 0f
+                            selection = null
+                            horizontal = !horizontal
+                            dismissTools()
+                        }
+                        ReaderToolTile("旋转页面", R.drawable.inkask_ic_rotate_cw, Modifier.weight(1f)) {
+                            across = 0f
+                            selection = null
+                            rotation = (rotation + 90) % 360
+                            dismissTools()
+                        }
+                    }
                 }
-                ReaderButton(if (answerPosition == null) "放大" else "放大回答", R.drawable.inkask_ic_plus) { changeZoom(.1f) }
+                if (analyzing != null) {
+                    ReaderToolAction("AI 解析 $analysisProgress · 停止", R.drawable.inkask_ic_close) {
+                        analyzing?.cancel()
+                        dismissTools()
+                    }
+                }
+                if (answerPosition == null) {
+                    if (scanning != null) ReaderToolAction("取消识别", R.drawable.inkask_ic_close) {
+                        scanning?.cancel()
+                        dismissTools()
+                    } else if (analyzing == null && (rawText.isBlank() || recognized != null)) ReaderToolAction(
+                        if (recognized != null) "重新识别" else "识别本页", R.drawable.inkask_ic_scan,
+                    ) {
+                        recognizePage()
+                        dismissTools()
+                    }
+                    if (analyzing == null) ReaderToolAction(
+                        "AI 解析 PDF…", R.drawable.inkask_ic_sparkles, enabled = scanning == null,
+                    ) {
+                        analysisDialog = true
+                        dismissTools()
+                    }
+                    if (pages[page]?.currentPdfAnalysis() != null) ReaderToolAction("查看本页解析", R.drawable.inkask_ic_file_text) {
+                        analysisResultPage = page
+                        dismissTools()
+                    }
+                    if (pages.values.any { it.has("analysis") }) ReaderToolAction("AI 文档结构", R.drawable.inkask_ic_folder_tree) {
+                        analysisOutline = true
+                        dismissTools()
+                    }
+                } else {
+                    if (answers.size > 1) ReaderToolAction("切换本便签的回答", R.drawable.inkask_ic_message_square) {
+                        dismissTools()
+                        answerPicker = true
+                    }
+                    ReaderToolAction("便签信息", R.drawable.inkask_ic_file_text) {
+                        dismissTools()
+                        detailsNoteId = answerPosition.first
+                    }
+                }
             }
-            if (analyzing != null) {
-                DropdownMenuItem(text = { Text("AI 解析 $analysisProgress · 停止") }, onClick = {
-                    analyzing?.cancel()
-                    toolsMenu = false
-                })
-            }
-            if (answerPosition == null) {
-                DropdownMenuItem(text = { Text(if (horizontal) "切换为上下拼接" else "切换为左右拼接") }, onClick = {
-                    across = 0f; selection = null; horizontal = !horizontal; toolsMenu = false
-                })
-                DropdownMenuItem(text = { Text("旋转页面") }, onClick = {
-                    across = 0f; selection = null; rotation = (rotation + 90) % 360; toolsMenu = false
-                })
-                if (scanning != null) DropdownMenuItem(text = { Text("取消识别") }, onClick = {
-                    scanning?.cancel(); toolsMenu = false
-                }) else if (analyzing == null && (rawText.isBlank() || recognized != null)) DropdownMenuItem(
-                    text = { Text(if (recognized != null) "重新识别" else "识别本页") },
-                    onClick = { recognizePage(); toolsMenu = false },
-                )
-                if (analyzing == null) DropdownMenuItem(
-                    text = { Text("AI 解析 PDF…") }, enabled = scanning == null,
-                    onClick = { analysisDialog = true; toolsMenu = false },
-                )
-                if (pages[page]?.currentPdfAnalysis() != null) DropdownMenuItem(
-                    text = { Text("查看本页解析") }, onClick = { analysisResultPage = page; toolsMenu = false },
-                )
-                if (pages.values.any { it.has("analysis") }) DropdownMenuItem(
-                    text = { Text("AI 文档结构") }, onClick = { analysisOutline = true; toolsMenu = false },
-                )
-            } else {
-                if (answers.size > 1) DropdownMenuItem(text = { Text("切换本便签的回答") }, onClick = {
-                    toolsMenu = false; answerPicker = true
-                })
-                DropdownMenuItem(text = { Text("便签信息") }, onClick = {
-                    toolsMenu = false; detailsNoteId = answerPosition.first
-                })
-            }
-            HorizontalDivider(color = Line)
-            ExportKind.entries.forEach { kind ->
-                DropdownMenuItem(text = { Text("导出${kind.label}") }, onClick = {
-                    toolsMenu = false
-                    export(kind)
-                })
-            }
-            DropdownMenuItem(text = { Text("帮助与设置") }, onClick = { toolsMenu = false; openSettings() })
-            DropdownMenuItem(text = { Text("返回资料库") }, onClick = { toolsMenu = false; openLibrary() })
         }
         val pageAnchor = pageButtonBounds?.translate(-rootPosition)
         if (pageJumpOpen) {
