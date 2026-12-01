@@ -164,6 +164,8 @@ internal fun InkAsk(workspace: Workspace) {
         val statusHeight = with(LocalDensity.current) { WindowInsets.statusBarsIgnoringVisibility.getTop(this).toDp() }
         Modifier.windowInsetsPadding(WindowInsets(top = statusHeight.coerceAtMost(28.dp)))
     } else Modifier
+    val document = opened
+    val readerSidebar = remember(document?.pdf) { ReaderSidebarSession() }
     Box(Modifier.fillMaxSize().background(Desk).safeDrawingPadding().then(libraryStatusInset).imePadding()) {
         Column(Modifier.fillMaxSize().then(if (drawer && opened == null) Modifier.clearAndSetSemantics {} else Modifier)) {
             if (trouble.isNotBlank()) {
@@ -172,7 +174,6 @@ internal fun InkAsk(workspace: Workspace) {
                     Control("×", "关闭通知") { trouble = "" }
                 }
             }
-            val document = opened
             if (document == null) {
                 LibraryScreen(workspace, library, folder, query, { query = it }, { folder = it }, busy, addPdf, importArchive,
                     openSidebar = { drawer = !drawer }, openSettings = { showSettings = true },
@@ -210,33 +211,31 @@ internal fun InkAsk(workspace: Workspace) {
                             export.launch(document.item.name.substringBeforeLast('.') + kind.suffix)
                         },
                         report = { trouble = it },
-                        sidebar = { notes, openNote ->
-                            ReaderSidebar(
-                                drawer, library, document.item.id, readerHistory, busy, workspace, onDismiss = { drawer = false },
-                                onDocument = { item ->
-                                    if (item.id != document.item.id) act {
-                                        open(item, keepReaderSidebar = true)
-                                        folder = library.membership[item.id]
-                                        query = ""
-                                    }
-                                },
-                                reader = ReaderSidebarActions(notes,
-                                    openNote = { id -> openNote(id); drawer = false },
-                                    splitNote = { splitUpgrade = true },
-                                    splitDocument = { splitUpgrade = true },
-                                ),
-                            )
-                        },
+                        sidebar = readerSidebar,
                     )
                 }
             }
         }
-        if (opened == null) LibrarySidebar(
+        if (document == null) LibrarySidebar(
             drawer, library, folder, null, query, { query = it }, busy, onDismiss = { drawer = false },
             onFolder = { target -> query = ""; showLibrary(target) },
             onDocument = { item -> act { open(item); folder = library.membership[item.id]; query = "" } },
             openPdf = addPdf, importArchive = importArchive,
             openSettings = { showSettings = true; drawer = false },
+        ) else ReaderSidebar(
+            drawer, library, document.item.id, readerHistory, busy, workspace, onDismiss = { drawer = false },
+            onDocument = { item ->
+                if (item.id != document.item.id) act {
+                    open(item, keepReaderSidebar = true)
+                    folder = library.membership[item.id]
+                    query = ""
+                }
+            },
+            reader = ReaderSidebarActions(readerSidebar.content,
+                openNote = { id -> readerSidebar.openNote(id); drawer = false },
+                splitNote = { splitUpgrade = true },
+                splitDocument = { splitUpgrade = true },
+            ),
         )
     }
     if (splitUpgrade) {

@@ -31,6 +31,11 @@ import androidx.compose.ui.unit.sp
 internal data class ReaderSidebarNote(val id: String, val title: String, val page: Int)
 internal data class ReaderSidebarContent(val page: Int, val notes: List<ReaderSidebarNote>, val activeNote: String?)
 
+internal class ReaderSidebarSession {
+    var content by mutableStateOf(ReaderSidebarContent(1, emptyList(), null))
+    var openNote: (String) -> Unit = {}
+}
+
 internal data class ReaderSidebarActions(
     val content: ReaderSidebarContent,
     val openNote: (String) -> Unit,
@@ -47,6 +52,14 @@ internal fun ReaderSidebar(
 ) {
     var notesTab by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var recentOnOpen by remember(history) { mutableStateOf(history.documents) }
+    var documentOnOpen by remember { mutableStateOf(activeDocument) }
+    LaunchedEffect(visible, history) {
+        if (visible) {
+            recentOnOpen = history.documents
+            documentOnOpen = activeDocument
+        }
+    }
     SidebarFrame(visible, "阅读侧栏", onDismiss.takeIf { dismissOnOutside }) {
         Box(Modifier.fillMaxWidth()) {
             HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = Line)
@@ -61,7 +74,10 @@ internal fun ReaderSidebar(
         }
         Spacer(Modifier.height(8.dp))
         if (notesTab) key(activeDocument) { SidebarNotes(reader, busy) }
-        else SidebarDocuments(workspace, library, activeDocument, history, busy, query, { query = it }, onDocument, reader.splitDocument)
+        else SidebarDocuments(
+            workspace, library, activeDocument, documentOnOpen, recentOnOpen, history, busy,
+            query, { query = it }, onDocument, reader.splitDocument,
+        )
     }
 }
 
@@ -69,17 +85,17 @@ private data class SidebarTreeRow(val folder: Folder?, val file: PdfItem?, val d
 
 @Composable
 private fun ColumnScope.SidebarDocuments(
-    workspace: Workspace, library: Library, activeDocument: String, history: ReaderHistory, busy: Boolean,
+    workspace: Workspace, library: Library, activeDocument: String, documentOnOpen: String, recent: List<String>,
+    history: ReaderHistory, busy: Boolean,
     query: String, onSearch: (String) -> Unit, open: (PdfItem) -> Unit, split: (PdfItem) -> Unit,
 ) {
     val folders = remember(library.folders) { library.folders.associateBy(Folder::id) }
-    val activePath = remember(folders, library.membership, activeDocument) {
-        generateSequence(library.membership[activeDocument]?.let(folders::get)) { folders[it.parentId] }
+    val activePath = remember(folders, library.membership, documentOnOpen) {
+        generateSequence(library.membership[documentOnOpen]?.let(folders::get)) { folders[it.parentId] }
             .take(folders.size).map(Folder::id).toSet()
     }
     var expanded by remember { mutableStateOf(activePath) }
-    LaunchedEffect(activeDocument, activePath) { expanded = expanded + activePath }
-    val recent = history.documents
+    LaunchedEffect(activePath) { expanded = expanded + activePath }
     val tree = history.showTree
     val term = query.trim()
     val rows = remember(library, expanded, tree, recent, term) {

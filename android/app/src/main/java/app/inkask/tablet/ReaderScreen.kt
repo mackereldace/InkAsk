@@ -70,7 +70,7 @@ internal fun ReaderScreen(
     islandPosition: ReaderIslandPosition, onMoveIsland: (ReaderIslandPosition) -> Unit,
     openDrawer: () -> Unit, openLibrary: () -> Unit, openSettings: () -> Unit,
     export: (ExportKind) -> Unit, report: (String) -> Unit,
-    sidebar: @Composable (ReaderSidebarContent, (String) -> Unit) -> Unit,
+    sidebar: ReaderSidebarSession,
 ) {
     val scope = rememberCoroutineScope()
     val pdf = doc.pdf
@@ -839,7 +839,10 @@ internal fun ReaderScreen(
         } else scrubPage?.let { number ->
             ReaderPageScrubIndicator(number, pdf.pageCount, pageAnchor, islandPosition.vertical)
         }
-        sidebar(ReaderSidebarContent(page, sidebarNotes, timeline.firstOrNull()?.optString("id")), ::openNote)
+        SideEffect {
+            sidebar.content = ReaderSidebarContent(page, sidebarNotes, timeline.firstOrNull()?.optString("id"))
+            sidebar.openNote = ::openNote
+        }
     }
 
     if (pathOpen && timeline.isNotEmpty()) {
