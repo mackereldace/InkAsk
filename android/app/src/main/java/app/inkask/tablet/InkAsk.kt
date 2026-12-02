@@ -85,7 +85,7 @@ internal fun InkAsk(workspace: Workspace) {
     var opened by remember { mutableStateOf<Opened?>(null) }
     var folder by remember { mutableStateOf<String?>(null) }
     var drawer by remember { mutableStateOf(false) }
-    var splitUpgrade by remember { mutableStateOf(false) }
+    var splitUpgrade by remember { mutableStateOf<SplitUpgradePrompt?>(null) }
     var query by remember { mutableStateOf("") }
     var trouble by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -177,6 +177,18 @@ internal fun InkAsk(workspace: Workspace) {
     } else Modifier
     val document = opened
     val readerSidebar = remember(document?.pdf) { ReaderSidebarSession() }
+    fun openReaderDocument(item: PdfItem, keepSidebar: Boolean) {
+        if (item.id == opened?.item?.id) return
+        act {
+            open(item, keepReaderSidebar = keepSidebar)
+            folder = library.membership[item.id]
+            query = ""
+        }
+    }
+    fun openReaderNote(id: String) {
+        readerSidebar.openNote(id)
+        drawer = false
+    }
     Box(Modifier.fillMaxSize().background(Desk).safeDrawingPadding().then(libraryStatusInset).imePadding()) {
         Column(Modifier.fillMaxSize().then(if (drawer && opened == null) Modifier.clearAndSetSemantics {} else Modifier)) {
             if (trouble.isNotBlank()) {
@@ -239,27 +251,26 @@ internal fun InkAsk(workspace: Workspace) {
             openSettings = { showSettings = true; drawer = false },
         ) else ReaderSidebar(
             drawer, library, document.item.id, readerHistory, busy, workspace, onDismiss = { drawer = false },
-            onDocument = { item ->
-                if (item.id != document.item.id) act {
-                    open(item, keepReaderSidebar = true)
-                    folder = library.membership[item.id]
-                    query = ""
-                }
-            },
+            onDocument = { item -> openReaderDocument(item, keepSidebar = true) },
             reader = ReaderSidebarActions(readerSidebar.content,
-                openNote = { id -> readerSidebar.openNote(id); drawer = false },
-                splitNote = { splitUpgrade = true },
-                splitDocument = { splitUpgrade = true },
+                openNote = ::openReaderNote,
+                splitNote = { note ->
+                    splitUpgrade = SplitUpgradePrompt(withFollowUp = true) { openReaderNote(note.id) }
+                },
+                splitDocument = { item ->
+                    splitUpgrade = SplitUpgradePrompt(withFollowUp = false,
+                        openSingle = if (item.id == document.item.id) null else {
+                            { openReaderDocument(item, keepSidebar = false) }
+                        },
+                    )
+                },
             ),
         )
     }
-    if (splitUpgrade) {
-        AlertDialog(
-            onDismissRequest = { splitUpgrade = false },
-            title = { Text("分屏是升级版功能") },
-            text = { Text("升级版支持同时阅读两份 PDF，或并排查看 PDF 和追问。") },
-            confirmButton = { TextButton(onClick = { splitUpgrade = false }) { Text("知道了") } },
-            containerColor = Paper,
+    splitUpgrade?.let { prompt ->
+        SplitUpgradeDialog(
+            prompt, onDismiss = { splitUpgrade = null },
+            onContinue = { splitUpgrade = null; drawer = false },
         )
     }
     if (showSettings) {
