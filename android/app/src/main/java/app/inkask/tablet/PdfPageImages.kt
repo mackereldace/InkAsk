@@ -27,23 +27,48 @@ internal class PdfPageImages(private val pdf: NativePdf) {
     private val previews = object : LruCache<Key, PdfPreview>(10 * 1024 * 1024) {
         override fun sizeOf(key: Key, value: PdfPreview) = value.bitmap.allocationByteCount
     }
-    private val details = object : LruCache<Key, Detail>(32 * 1024 * 1024) {
+    private val visibleDetails = mutableMapOf<Key, Detail>()
+    private val offscreenDetails = object : LruCache<Key, Detail>(32 * 1024 * 1024) {
         override fun sizeOf(key: Key, value: Detail) = value.bitmap.allocationByteCount
     }
     private val failures = LruCache<Key, Boolean>(32)
     private val updates = mutableIntStateOf(0)
 
+    fun keepVisibleDetails(visible: IntRange, rotation: Int) {
+        // Promote before evicting anything so pages entering view keep their detail.
+        for (page in visible) {
+            val key = Key(page, rotation)
+            offscreenDetails.remove(key)?.let { visibleDetails[key] = it }
+        }
+        val entries = visibleDetails.iterator()
+        while (entries.hasNext()) {
+            val (key, detail) = entries.next()
+            if (key.rotation != rotation || key.page !in visible) {
+                entries.remove()
+                offscreenDetails.put(key, detail)
+            }
+        }
+        trimOffscreenDetails()
+    }
+
+    private fun detail(key: Key): Detail? = visibleDetails[key] ?: offscreenDetails.get(key)
+
+    private fun trimOffscreenDetails() {
+        val visibleBytes = visibleDetails.values.sumOf { it.bitmap.allocationByteCount }
+        offscreenDetails.trimToSize((offscreenDetails.maxSize() - visibleBytes).coerceAtLeast(0))
+    }
+
     fun frame(page: Int, rotation: Int): PdfPageFrame {
         updates.intValue
         val key = Key(page, rotation)
-        val detail = details.get(key)
+        val detail = detail(key)
         val preview = previews.get(key)
         return PdfPageFrame(detail?.size ?: preview?.size, detail?.bitmap ?: preview?.bitmap, failures.get(key) == true)
     }
 
     suspend fun preparePreview(page: Int, rotation: Int) {
         val key = Key(page, rotation)
-        if (previews.get(key) != null || details.get(key) != null || failures.get(key) == true) return
+        if (previews.get(key) != null || detail(key) != null || failures.get(key) == true) return
         try {
             withContext(worker) {
                 try {
@@ -61,17 +86,17 @@ internal class PdfPageImages(private val pdf: NativePdf) {
     suspend fun prepareDetail(page: Int, rotation: Int, width: Int) {
         val key = Key(page, rotation)
         val preview = previews.get(key)
-        val existing = details.get(key)
+        val existing = detail(key)
         val size = existing?.size ?: preview?.size ?: return
         if ((existing?.requestedWidth ?: 0) >= width || (preview?.bitmap?.width ?: 0) >= width) return
-        try {
-            withContext(worker) {
-                val bitmap = try { pdf.render(page, width, rotation) } catch (_: RuntimeException) { return@withContext }
-                details.put(key, Detail(size, bitmap, width))
-            }
-        } finally {
-            if (details.get(key) !== existing) updates.intValue++
-        }
+        val bitmap = withContext(worker) {
+            try { pdf.render(page, width, rotation) } catch (_: RuntimeException) { null }
+        } ?: return
+        // Visible pages can exceed the cache budget at some zoom levels. Keep them
+        // until they leave the screen, and use the remaining budget for past pages.
+        visibleDetails[key] = Detail(size, bitmap, width)
+        trimOffscreenDetails()
+        updates.intValue++
     }
 }
 
@@ -100,6 +125,7 @@ internal fun LoadPdfPageImages(images: PdfPageImages, scroll: LazyListState, rot
             PdfRenderWindow(first..last, moving, if (moving) 0 else renderWidth)
         }.collectLatest { window ->
             val visible = window.visible
+            images.keepVisibleDetails(visible, rotation)
             if (visible.first != previousFirst) forward = visible.first > previousFirst
             previousFirst = visible.first
             val nearby = nearbyPreviewPages(visible, images.pageCount, forward)
