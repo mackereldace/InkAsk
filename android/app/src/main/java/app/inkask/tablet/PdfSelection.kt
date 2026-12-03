@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -184,10 +185,12 @@ internal fun Modifier.pdfSelectionGestures(
 
             var resolving: Job? = null
             var fling: Job? = null
+            var flingVelocity = Offset.Zero
             var lastTapTime = 0L
             var lastTap = Offset.Unspecified
             val edge = 52.dp.toPx()
             val maxScroll = 900.dp.toPx()
+            val boostThreshold = maxOf(350.dp.toPx(), viewConfiguration.minimumFlingVelocity)
             fun handleStart(position: Offset): PdfEndpoint? {
                 val finger = window(position) ?: return null
                 if (markers.size != 2) return null
@@ -208,19 +211,23 @@ internal fun Modifier.pdfSelectionGestures(
             fun transform(factor: Float, point: Offset) {
                 window(point)?.let { zoomBy(factor, it) }
             }
-            fun pan(delta: Offset, scrollAlong: (Float) -> Float): Boolean {
+            fun pan(delta: Offset, scrollAlong: (Float) -> Float): Offset {
                 val main = if (horizontal) delta.x else delta.y
                 val cross = if (horizontal) delta.y else delta.x
-                val scrolled = scrollAlong(main * mainDirection)
+                val scrolled = scrollAlong(main * mainDirection) * mainDirection
                 val panned = panAcross(cross)
-                return scrolled != 0f || panned != 0f
+                return if (horizontal) Offset(scrolled, panned) else Offset(panned, scrolled)
             }
-            fun flingPan(velocity: Offset): Job = scope.launch {
+            fun flingPan(initialVelocity: Offset): Job = scope.launch {
                 scroll.scroll {
                     var previous = Offset.Zero
-                    AnimationState(Offset.VectorConverter, Offset.Zero, velocity).animateDecay(decay) {
+                    AnimationState(Offset.VectorConverter, Offset.Zero, initialVelocity).animateDecay(decay) {
                         val delta = value - previous
-                        if (delta != Offset.Zero && !pan(delta, ::scrollBy)) cancelAnimation()
+                        if (delta != Offset.Zero) {
+                            val applied = pan(delta, ::scrollBy)
+                            flingVelocity = pdfFlingVelocityOnMovedAxes(velocity, applied)
+                            if (applied == Offset.Zero) cancelAnimation()
+                        }
                         previous = value
                     }
                 }
@@ -228,9 +235,16 @@ internal fun Modifier.pdfSelectionGestures(
             try {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val previousVelocity = flingVelocity.takeIf {
+                        down.type == PointerType.Touch && fling?.isActive == true && it.getDistance() >= boostThreshold
+                    }
                     fling?.cancel()
                     fling = null
+                    flingVelocity = Offset.Zero
                     if (down.isConsumed) return@awaitEachGesture
+                    val carry = previousVelocity?.let {
+                        PdfFlingCarry(it, down.uptimeMillis, down.position, boostThreshold, 3.dp.toPx())
+                    }
                     if (scroll.isScrollInProgress) {
                         scope.launch(start = CoroutineStart.UNDISPATCHED) { scroll.stopScroll(MutatePriority.UserInput) }
                     }
@@ -245,6 +259,10 @@ internal fun Modifier.pdfSelectionGestures(
                                 if (event.inkClaimed()) break
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (event.pointerCount() != 1 || change == null) break
+                                if (carry != null) {
+                                    for (sample in change.historical) carry.track(sample.uptimeMillis, sample.position)
+                                    carry.track(change.uptimeMillis, change.position)
+                                }
                                 val delta = change.position - down.position
                                 val distance = delta.getDistance()
                                 if (distance > viewConfiguration.touchSlop) {
@@ -299,7 +317,11 @@ internal fun Modifier.pdfSelectionGestures(
                                 if (tracker != null) event.changes.firstOrNull { it.id == down.id }?.let { change ->
                                     pan(change.position - lastPosition, scroll::dispatchRawDelta)
                                     lastPosition = change.position
-                                    for (sample in change.historical) tracker.sample(sample.uptimeMillis, sample.position)
+                                    for (sample in change.historical) {
+                                        carry?.track(sample.uptimeMillis, sample.position)
+                                        tracker.sample(sample.uptimeMillis, sample.position)
+                                    }
+                                    carry?.track(change.uptimeMillis, change.position)
                                     tracker.sample(change.uptimeMillis, change.position)
                                     change.consume()
                                 }
@@ -314,10 +336,12 @@ internal fun Modifier.pdfSelectionGestures(
                                 } ?: false
                                 if (up != null && !canceled) {
                                     val max = viewConfiguration.maximumFlingVelocity
-                                    val speed = tracker.panRelease(up.uptimeMillis)
+                                    val release = tracker.panRelease(up.uptimeMillis)
+                                    val speed = carry?.release(up.uptimeMillis, release) ?: release
                                     val initialVelocity = Offset(speed.x.coerceIn(-max, max), speed.y.coerceIn(-max, max))
                                     up.consume()
                                     if (initialVelocity.getDistance() >= viewConfiguration.minimumFlingVelocity) {
+                                        flingVelocity = initialVelocity
                                         fling = flingPan(initialVelocity)
                                     }
                                 }
