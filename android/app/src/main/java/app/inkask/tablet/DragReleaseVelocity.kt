@@ -13,6 +13,20 @@ internal class DragReleaseVelocity(downTime: Long, downPosition: Offset) {
         samples.addLast(Sample(time, position))
     }
 
+    fun panRelease(time: Long): Offset {
+        val last = samples.last()
+        val startTime = maxOf(samples.first().time, time - 32L)
+        val elapsed = time - startTime
+        if (elapsed < 5L || last.time <= startTime) return Offset.Zero
+        val firstAfter = samples.indexOfFirst { it.time > startTime }
+        val before = samples[firstAfter - 1]
+        val after = samples[firstAfter]
+        val fraction = (startTime - before.time).toFloat() / (after.time - before.time)
+        val start = before.position + (after.position - before.position) * fraction
+        // Average measured motion near lift-off, including time spent slowing to a stop.
+        return (last.position - start) * (1_000f / elapsed)
+    }
+
     fun release(time: Long, position: Offset): Offset {
         if (time - samples.last().time > 48L) return Offset.Zero
         sample(time, position)

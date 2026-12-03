@@ -3,6 +3,7 @@ package app.inkask.tablet
 import android.graphics.Matrix
 import android.graphics.Point
 import android.graphics.RectF
+import android.view.MotionEvent
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDecay
@@ -19,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
@@ -26,14 +28,12 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -115,6 +115,7 @@ private class PdfViewport {
     var coordinates: LayoutCoordinates? = null
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun Modifier.pdfSelectionGestures(
     pdf: NativePdf, scroll: LazyListState, horizontal: Boolean, mode: PdfSelectionMode,
@@ -228,7 +229,11 @@ internal fun Modifier.pdfSelectionGestures(
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     fling?.cancel()
+                    fling = null
                     if (down.isConsumed) return@awaitEachGesture
+                    if (scroll.isScrollInProgress) {
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { scroll.stopScroll(MutatePriority.UserInput) }
+                    }
                     val fixed = if (textMode) handleStart(down.position) else null
                     val touched = endpoint(down.position, insidePage = true)
                     var event: PointerEvent = currentEvent
@@ -284,10 +289,7 @@ internal fun Modifier.pdfSelectionGestures(
                             }
                             lastTapTime = 0L
                             var lastPosition = dragStart ?: down.position
-                            val tracker = dragStart?.let {
-                                scope.launch(start = CoroutineStart.UNDISPATCHED) { scroll.stopScroll(MutatePriority.UserInput) }
-                                VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
-                            }
+                            val tracker = dragStart?.let { DragReleaseVelocity(down.uptimeMillis, down.position) }
                             while (event.pointerCount() > 0) {
                                 if (event.inkClaimed()) return@awaitEachGesture
                                 if (event.pointerCount() >= 2) {
@@ -297,18 +299,23 @@ internal fun Modifier.pdfSelectionGestures(
                                 if (tracker != null) event.changes.firstOrNull { it.id == down.id }?.let { change ->
                                     pan(change.position - lastPosition, scroll::dispatchRawDelta)
                                     lastPosition = change.position
-                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                    for (sample in change.historical) tracker.sample(sample.uptimeMillis, sample.position)
+                                    tracker.sample(change.uptimeMillis, change.position)
                                     change.consume()
                                 }
                                 event = awaitPointerEvent(PointerEventPass.Initial)
                             }
                             if (tracker != null && event.pointerCount() == 0) {
-                                val up = event.changes.firstOrNull { it.id == down.id && it.changedToUpIgnoreConsumed() }
-                                if (up != null) {
-                                    tracker.addPosition(up.uptimeMillis, up.position)
+                                val up = event.changes.firstOrNull {
+                                    it.id == down.id && it.changedToUpIgnoreConsumed() && !it.isConsumed
+                                }
+                                val canceled = event.motionEvent?.let {
+                                    it.actionMasked == MotionEvent.ACTION_CANCEL || it.flags and MotionEvent.FLAG_CANCELED != 0
+                                } ?: false
+                                if (up != null && !canceled) {
                                     val max = viewConfiguration.maximumFlingVelocity
-                                    val velocity = tracker.calculateVelocity(Velocity(max, max))
-                                    val initialVelocity = Offset(velocity.x, velocity.y)
+                                    val speed = tracker.panRelease(up.uptimeMillis)
+                                    val initialVelocity = Offset(speed.x.coerceIn(-max, max), speed.y.coerceIn(-max, max))
                                     up.consume()
                                     if (initialVelocity.getDistance() >= viewConfiguration.minimumFlingVelocity) {
                                         fling = flingPan(initialVelocity)
