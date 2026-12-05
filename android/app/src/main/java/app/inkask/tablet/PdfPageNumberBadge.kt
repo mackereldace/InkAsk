@@ -1,13 +1,16 @@
 package app.inkask.tablet
 
+import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -26,6 +29,7 @@ import kotlin.math.roundToInt
 
 internal val DefaultPdfPageNumberPosition = Offset(.035f, .025f)
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun PdfPageNumberBadge(
     page: Int, pageWidth: Dp, pageHeight: Dp, position: Offset,
@@ -45,7 +49,7 @@ internal fun PdfPageNumberBadge(
     val updateBounds by rememberUpdatedState(onBounds)
     DisposableEffect(page) { onDispose { updateBounds(null) } }
     Box(
-        Modifier.offset {
+        Modifier.absoluteOffset {
             val at = draft ?: currentPosition
             IntOffset((at.x * travel.x).roundToInt(), (at.y * travel.y).roundToInt())
         }.sizeIn(minWidth = minOf(44.dp, pageWidth), minHeight = minOf(36.dp, pageHeight), maxWidth = pageWidth, maxHeight = pageHeight)
@@ -58,25 +62,38 @@ internal fun PdfPageNumberBadge(
             }
             .semantics { contentDescription = "页码标记：第 $page 页" }
             .pointerInput(page) {
-                var last = Offset.Unspecified
-                detectDragGestures(
-                    onDragStart = { position ->
-                        draft = currentPosition
-                        last = coordinates?.localToWindow(position) ?: Offset.Unspecified
-                    },
-                    onDragEnd = { draft?.let(commit); draft = null },
-                    onDragCancel = { draft = null },
-                ) { change, drag ->
-                    change.consume()
-                    val point = coordinates?.takeIf { it.isAttached }?.localToWindow(change.position)
-                    val delta = if (point != null && last != Offset.Unspecified && point != last) point - last else drag
-                    last = point ?: Offset.Unspecified
-                    val at = draft ?: currentPosition
-                    val size = range
-                    draft = Offset(
-                        if (size.x > 0f) (at.x + delta.x / size.x).coerceIn(0f, 1f) else at.x,
-                        if (size.y > 0f) (at.y + delta.y / size.y).coerceIn(0f, 1f) else at.y,
-                    )
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val origin = coordinates?.takeIf { it.isAttached }?.localToWindow(down.position)
+                        ?: return@awaitEachGesture
+                    val start = currentPosition
+                    down.consume()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            val canceled = event.motionEvent?.let {
+                                it.actionMasked == MotionEvent.ACTION_CANCEL || it.flags and MotionEvent.FLAG_CANCELED != 0
+                            } == true
+                            if (canceled || change.isConsumed || event.pointerCount() > 1) break
+                            val point = coordinates?.takeIf { it.isAttached }?.localToWindow(change.position) ?: break
+                            val delta = point - origin
+                            change.consume()
+                            if (draft != null || delta.getDistance() >= viewConfiguration.touchSlop) {
+                                val size = range
+                                draft = Offset(
+                                    if (size.x > 0f) (start.x + delta.x / size.x).coerceIn(0f, 1f) else start.x,
+                                    if (size.y > 0f) (start.y + delta.y / size.y).coerceIn(0f, 1f) else start.y,
+                                )
+                            }
+                            if (!change.pressed) {
+                                draft?.let(commit)
+                                break
+                            }
+                        }
+                    } finally {
+                        draft = null
+                    }
                 }
             }.padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
