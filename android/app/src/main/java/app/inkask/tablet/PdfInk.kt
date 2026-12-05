@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -162,7 +163,7 @@ internal fun androidx.compose.ui.input.pointer.PointerEvent.inkClaimed(): Boolea
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun Modifier.pdfInkInput(
-    session: PdfInkSession, tool: PdfInkTool, layouts: Map<Int, PdfPageLayout>,
+    session: PdfInkSession, tool: PdfInkTool, layouts: Map<Int, PdfPageLayout>, pageNumberBounds: Map<Int, Rect>,
     viewport: () -> LayoutCoordinates?, strokes: (Int) -> List<InkStroke>,
     onBegin: suspend () -> Unit, onCommit: (PdfInkEdit) -> Unit,
 ): Modifier {
@@ -194,6 +195,8 @@ internal fun Modifier.pdfInkInput(
                     val raw = event.motionEvent
                     val start = event.changes.firstOrNull { it.type.isInkPointer() && it.changedToDownIgnoreConsumed() && !it.isConsumed }
                     if (pointer == null && currentTool != PdfInkTool.Browse && start != null) {
+                        val hitNumber = window(start.position)?.let { point -> pageNumberBounds.values.any { it.contains(point) } } == true
+                        if (hitNumber) continue
                         val page = layouts.entries.firstOrNull { (_, layout) -> paper(layout, start.position) != null }?.key
                         if (page != null) {
                             val barrelEraser = raw != null && raw.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0

@@ -41,7 +41,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -78,6 +77,7 @@ internal fun ReaderScreen(
     openDrawer: () -> Unit, openLibrary: () -> Unit, openSettings: () -> Unit,
     export: (ExportKind) -> Unit, report: (String) -> Unit,
     inkTool: PdfInkTool, onInkTool: (PdfInkTool) -> Unit,
+    showPageNumbers: Boolean, onShowPageNumbers: (Boolean) -> Unit,
     sidebar: ReaderSidebarSession,
 ) {
     val scope = rememberCoroutineScope()
@@ -131,6 +131,26 @@ internal fun ReaderScreen(
     var zoomPadding by remember(scroll) { mutableStateOf<PdfScrollPadding?>(null) }
     val pageImages = remember(pdf) { PdfPageImages(pdf) }
     val pageLayouts = remember(pdf) { mutableMapOf<Int, PdfPageLayout>() }
+    val pageNumberBounds = remember(pdf) { mutableMapOf<Int, Rect>() }
+    val pendingPageNumbers = remember(pdf) { mutableStateMapOf<Int, Offset>() }
+    val pageNumberWrites = remember(pdf) { Mutex() }
+    fun movePageNumber(number: Int, at: Offset) {
+        pendingPageNumbers[number] = at
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                withContext(NonCancellable) {
+                    pageNumberWrites.withLock {
+                        val saved = withContext(Dispatchers.IO) {
+                            workspace.update(doc.item.id) { it.savePageNumberPosition(number, at) }
+                        }
+                        publishProject(saved)
+                    }
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { report("无法保存页码位置。") }
+            finally { if (pendingPageNumbers[number] == at) pendingPageNumbers.remove(number) }
+        }
+    }
     val ink = remember(pdf) { PdfInkSession() }
     val pendingInk = remember(pdf) { mutableStateListOf<PdfInkEdit>() }
     val inkWrites = remember(pdf) { Mutex() }
@@ -176,8 +196,6 @@ internal fun ReaderScreen(
         }
     }
     val pages = project.optJSONArray("pages").objects().associateBy { it.getInt("page") }
-    var rawText by remember { mutableStateOf("") }
-    val recognized = pages[page]?.takeIf { it.optString("source") == "ocr" && it.optString("status") == "ready" }
 
     LaunchedEffect(scroll, noteId) {
         if (noteId != null) return@LaunchedEffect
@@ -195,11 +213,6 @@ internal fun ReaderScreen(
         try { withContext(Dispatchers.IO) { workspace.update(doc.item.id) { it.put("view", state) } } }
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { report("无法保存阅读位置。") }
-    }
-    LaunchedEffect(page, pdf, scroll) {
-        snapshotFlow { !scroll.isScrollInProgress }.first { it }
-        delay(120)
-        rawText = withContext(Dispatchers.IO) { runCatching { pdf.text(page) }.getOrDefault("") }
     }
     val latestIndexedPages by rememberUpdatedState(pages)
     LaunchedEffect(pdf, scroll) {
@@ -477,20 +490,38 @@ internal fun ReaderScreen(
     }
 
     fun recognizePage() {
+        if (scanning != null || analyzing != null) return
         val target = page
         scanning = scope.launch {
             try {
                 val text = scanPage(pdf, target)
+                if (text.optString("status") != "ready" || text.optString("text").isBlank()) {
+                    report("本页未识别到文字，已保留现有文字层。")
+                    return@launch
+                }
+                val original = if (pdf.canSelectText) withContext(Dispatchers.IO) {
+                    runCatching { pdf.index(target) }.getOrNull()
+                } else null
                 publishProject(withContext(Dispatchers.IO) {
-                    workspace.update(doc.item.id) { current ->
-                        val previous = current.getJSONArray("pages").objects().filterNot { it.getInt("page") == target }
-                        current.put("pages", JSONArray(previous).put(text))
-                    }
+                    workspace.update(doc.item.id) { current -> current.useScannedPage(text, original) }
                 })
-                if (text.optString("status") == "empty") report("本页没有识别出文字，可框选截图。")
+                report("第 $target 页 OCR 完成。")
             } catch (error: kotlinx.coroutines.CancellationException) { throw error }
             catch (_: Exception) { report("本页识别失败。") }
             finally { scanning = null }
+        }
+    }
+
+    fun restorePageText() {
+        val target = page
+        scope.launch {
+            try {
+                publishProject(withContext(Dispatchers.IO) {
+                    workspace.update(doc.item.id) { it.restoreNativePageText(target) }
+                })
+                report("已切回第 $target 页的原文字层。")
+            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { report("无法切回原文字层。") }
         }
     }
 
@@ -718,7 +749,7 @@ internal fun ReaderScreen(
                 val pager = Modifier.fillMaxWidth().weight(1f).clipToBounds()
                     .onGloballyPositioned { viewportCoordinates = it }.onSizeChanged { viewportSize = it }
                     .pdfInkInput(
-                        ink, inkTool, pageLayouts, { viewportCoordinates }, { number -> pageStrokes(number) },
+                        ink, inkTool, pageLayouts, pageNumberBounds, { viewportCoordinates }, { number -> pageStrokes(number) },
                         onBegin = {
                             selection = null
                             scroll.stopScroll(MutatePriority.UserInput)
@@ -726,7 +757,7 @@ internal fun ReaderScreen(
                         onCommit = { edit -> saveInk(edit) },
                     )
                     .pdfSelectionGestures(
-                    pdf, scroll, horizontal, selectionMode, pageLayouts, pages,
+                    pdf, scroll, horizontal, selectionMode, pageLayouts, pages, pageNumberBounds,
                     handles = handles,
                     onZoomStart = ::beginZoom,
                     onZoom = { factor, position -> zoomTo(scale * factor, position) },
@@ -755,7 +786,12 @@ internal fun ReaderScreen(
                     val highlight = (draggingSelection ?: selection?.range)?.fragments?.firstOrNull { it.page == number } ?: located
                     PdfPageView(pdf, pageImages, number, paperWidth, rotation, noteAnchors[number].orEmpty(), highlight, pageLayouts,
                         handles, horizontal, across, crossSize, visiblePaper,
-                        strokes = pageStrokes(number), ink = ink, onNote = ::openNote)
+                        strokes = pageStrokes(number), ink = ink,
+                        pageNumber = if (showPageNumbers) pendingPageNumbers[number] ?: project.pageNumberPosition(number) else null,
+                        onPageNumberBounds = { bounds ->
+                            if (bounds == null) pageNumberBounds.remove(number) else pageNumberBounds[number] = bounds
+                        },
+                        onMovePageNumber = { at -> movePageNumber(number, at) }, onNote = ::openNote)
                 }
                 val padding = zoomPadding ?: normalPadding
                 val leading = with(density) { padding.leading.toDp() }
@@ -827,13 +863,47 @@ internal fun ReaderScreen(
                     settings = openSettings, report = report)
             }
         }
-        if (toolsMenu) ReaderPopover(
-            toolsAnchor?.translate(-rootPosition), islandPosition.vertical, "阅读工具菜单", dismiss = { toolsMenu = false },
-        ) {
-            val dismissTools = { toolsMenu = false }
-            val zoom = answerPosition?.let { answerScale } ?: scale
-            ReaderToolsContent(
-                doc.item.name, zoom, isAnswer = answerPosition != null,
+        val readingTools: @Composable (Rect?, Boolean, () -> Unit) -> Unit = { anchor, vertical, dismissTools ->
+            val isAnswer = answerPosition != null
+            val actions = if (!isAnswer) {
+                val direction = if (horizontal) "上下拼接" else "左右拼接"
+                listOf(
+                    ReaderWheelAction("页码", R.drawable.inkask_ic_list,
+                        if (showPageNumbers) "隐藏页内页码" else "显示页内页码", active = showPageNumbers) {
+                        onShowPageNumbers(!showPageNumbers)
+                    },
+                    ReaderWheelAction("拼接", if (horizontal) R.drawable.inkask_ic_rows else R.drawable.inkask_ic_columns,
+                        "切换为$direction") {
+                        across = 0f
+                        selection = null
+                        horizontal = !horizontal
+                        dismissTools()
+                    },
+                    ReaderWheelAction("旋转", R.drawable.inkask_ic_rotate_cw, "旋转页面") {
+                        across = 0f
+                        selection = null
+                        rotation = (rotation + 90) % 360
+                        dismissTools()
+                    },
+                    ReaderWheelAction(if (scanning != null) "停止" else "OCR",
+                        if (scanning != null) R.drawable.inkask_ic_close else R.drawable.inkask_ic_scan,
+                        if (scanning != null) "取消识别" else "强制 OCR 本页", enabled = analyzing == null) {
+                        if (scanning != null) scanning?.cancel() else recognizePage()
+                        dismissTools()
+                    },
+                )
+            } else buildList {
+                add(ReaderWheelAction("便签", R.drawable.inkask_ic_file_text, "便签信息") {
+                    detailsNoteId = answerPosition?.first
+                    dismissTools()
+                })
+                if (answers.size > 1) add(ReaderWheelAction("回答", R.drawable.inkask_ic_message_square, "切换本便签的回答") {
+                    answerPicker = true
+                    dismissTools()
+                })
+            }
+            ReaderToolWheel(
+                anchor, vertical, if (isAnswer) answerScale else scale, isAnswer,
                 changeZoom = { amount ->
                     if (answerPosition == null) zoomFromCenter(scale + amount)
                     else answerScales[answerPosition] = (answerScale + amount).coerceIn(.6f, 3f)
@@ -841,51 +911,24 @@ internal fun ReaderScreen(
                 resetZoom = {
                     if (answerPosition == null) fitPage() else answerScales[answerPosition] = 1f
                 },
-                export = { kind -> dismissTools(); export(kind) },
-                settings = { dismissTools(); openSettings() },
-                library = { dismissTools(); openLibrary() },
+                dismiss = dismissTools, actions = actions, inkTool = inkTool, selectInk = onInkTool,
             ) {
-                if (answerPosition == null) {
-                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val direction = if (horizontal) "上下拼接" else "左右拼接"
-                        ReaderToolTile(
-                            direction, if (horizontal) R.drawable.inkask_ic_rows else R.drawable.inkask_ic_columns,
-                            Modifier.weight(1f), description = "切换为$direction",
-                        ) {
-                            across = 0f
-                            selection = null
-                            horizontal = !horizontal
-                            dismissTools()
-                        }
-                        ReaderToolTile("旋转页面", R.drawable.inkask_ic_rotate_cw, Modifier.weight(1f)) {
-                            across = 0f
-                            selection = null
-                            rotation = (rotation + 90) % 360
-                            dismissTools()
-                        }
-                    }
-                    ReaderInkOptions(inkTool) { tool -> onInkTool(tool); dismissTools() }
-                }
                 if (analyzing != null) {
                     ReaderToolAction("AI 解析 $analysisProgress · 停止", R.drawable.inkask_ic_close) {
                         analyzing?.cancel()
                         dismissTools()
                     }
-                }
-                if (answerPosition == null) {
-                    if (scanning != null) ReaderToolAction("取消识别", R.drawable.inkask_ic_close) {
-                        scanning?.cancel()
-                        dismissTools()
-                    } else if (analyzing == null && (rawText.isBlank() || recognized != null)) ReaderToolAction(
-                        if (recognized != null) "重新识别" else "识别本页", R.drawable.inkask_ic_scan,
-                    ) {
-                        recognizePage()
+                } else if (!isAnswer) {
+                    ReaderToolAction("AI 解析 PDF…", R.drawable.inkask_ic_sparkles, enabled = scanning == null) {
+                        analysisDialog = true
                         dismissTools()
                     }
-                    if (analyzing == null) ReaderToolAction(
-                        "AI 解析 PDF…", R.drawable.inkask_ic_sparkles, enabled = scanning == null,
+                }
+                if (!isAnswer) {
+                    if (pages[page]?.has("nativeTextLayer") == true) ReaderToolAction(
+                        "使用原文字层", R.drawable.inkask_ic_text_cursor, enabled = scanning == null && analyzing == null,
                     ) {
-                        analysisDialog = true
+                        restorePageText()
                         dismissTools()
                     }
                     if (pages[page]?.currentPdfAnalysis() != null) ReaderToolAction("查看本页解析", R.drawable.inkask_ic_file_text) {
@@ -896,18 +939,14 @@ internal fun ReaderScreen(
                         analysisOutline = true
                         dismissTools()
                     }
-                } else {
-                    if (answers.size > 1) ReaderToolAction("切换本便签的回答", R.drawable.inkask_ic_message_square) {
-                        dismissTools()
-                        answerPicker = true
-                    }
-                    ReaderToolAction("便签信息", R.drawable.inkask_ic_file_text) {
-                        dismissTools()
-                        detailsNoteId = answerPosition.first
-                    }
                 }
+                ReaderToolsMore(
+                    { kind -> dismissTools(); export(kind) },
+                    { dismissTools(); openSettings() }, { dismissTools(); openLibrary() },
+                )
             }
         }
+        if (toolsMenu) readingTools(toolsAnchor?.translate(-rootPosition), islandPosition.vertical) { toolsMenu = false }
         val pageAnchor = pageButtonBounds?.translate(-rootPosition)
         if (pageJumpOpen) {
             ReaderPageJump(

@@ -33,7 +33,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.roundToInt
 
 private val ToolPanelShape = RoundedCornerShape(18.dp)
 private val ToolControlShape = RoundedCornerShape(10.dp)
@@ -59,35 +58,8 @@ internal fun ReaderPopover(
 }
 
 @Composable
-internal fun ReaderToolsContent(
-    filename: String, zoom: Float, isAnswer: Boolean,
-    changeZoom: (Float) -> Unit, resetZoom: () -> Unit, export: (ExportKind) -> Unit,
-    settings: () -> Unit, library: () -> Unit, content: @Composable ColumnScope.() -> Unit,
-) {
+internal fun ReaderToolsMore(export: (ExportKind) -> Unit, settings: () -> Unit, library: () -> Unit) {
     var exportOpen by remember { mutableStateOf(false) }
-    Row(
-        Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(painterResource(R.drawable.inkask_ic_file_text), null, Modifier.size(16.dp), tint = Green)
-        Text(filename, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-    Row(
-        Modifier.fillMaxWidth().clip(ToolControlShape).background(PaleGreen),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ToolZoomButton(Modifier.width(48.dp), if (isAnswer) "缩小回答" else "缩小", R.drawable.inkask_ic_minus) {
-            changeZoom(-.1f)
-        }
-        val percentage = "${(zoom * 100).roundToInt()}%"
-        ToolZoomButton(Modifier.weight(1f), "重置缩放", label = percentage, action = resetZoom)
-        ToolZoomButton(Modifier.width(48.dp), if (isAnswer) "放大回答" else "放大", R.drawable.inkask_ic_plus) {
-            changeZoom(.1f)
-        }
-    }
-    Spacer(Modifier.height(6.dp))
-    Column(content = content)
     HorizontalDivider(Modifier.padding(horizontal = 5.dp, vertical = 4.dp), color = Line)
     ReaderToolAction("导出", R.drawable.inkask_ic_arrow_down_to_line, expanded = exportOpen) { exportOpen = !exportOpen }
     if (exportOpen) Column(
@@ -100,22 +72,6 @@ internal fun ReaderToolsContent(
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         ReaderToolTile("帮助与设置", R.drawable.inkask_ic_settings, Modifier.weight(1f), action = settings)
         ReaderToolTile("返回资料库", R.drawable.inkask_ic_folder_open, Modifier.weight(1f), action = library)
-    }
-}
-
-@Composable
-private fun ToolZoomButton(
-    modifier: Modifier, description: String, icon: Int? = null, label: String? = null, action: () -> Unit,
-) {
-    Box(
-        modifier.height(48.dp).clickable(role = Role.Button, onClick = action).semantics {
-            contentDescription = description
-            if (label != null) stateDescription = label
-        },
-        contentAlignment = Alignment.Center,
-    ) {
-        if (icon != null) Icon(painterResource(icon), null, Modifier.size(17.dp), tint = Green)
-        else if (label != null) Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

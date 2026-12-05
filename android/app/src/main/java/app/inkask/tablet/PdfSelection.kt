@@ -23,6 +23,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEvent
@@ -120,7 +121,7 @@ private class PdfViewport {
 @Composable
 internal fun Modifier.pdfSelectionGestures(
     pdf: NativePdf, scroll: LazyListState, horizontal: Boolean, mode: PdfSelectionMode,
-    layouts: Map<Int, PdfPageLayout>, pages: Map<Int, JSONObject>,
+    layouts: Map<Int, PdfPageLayout>, pages: Map<Int, JSONObject>, pageNumberBounds: Map<Int, Rect>,
     handles: List<PdfHandle>,
     onZoomStart: (Offset) -> Unit, onZoom: (Float, Offset) -> Unit,
     canPanAcross: () -> Boolean, onPanAcross: (Float) -> Float, onDoubleTap: (Offset) -> Unit,
@@ -247,6 +248,9 @@ internal fun Modifier.pdfSelectionGestures(
                     }
                     if (scroll.isScrollInProgress) {
                         scope.launch(start = CoroutineStart.UNDISPATCHED) { scroll.stopScroll(MutatePriority.UserInput) }
+                    }
+                    if (window(down.position)?.let { point -> pageNumberBounds.values.any { it.contains(point) } } == true) {
+                        return@awaitEachGesture
                     }
                     val fixed = if (textMode) handleStart(down.position) else null
                     val touched = endpoint(down.position, insidePage = true)

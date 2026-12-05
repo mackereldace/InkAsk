@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -35,7 +36,9 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
                          notes: List<PageNote>, located: PdfRange?,
                          layouts: MutableMap<Int, PdfPageLayout>, handles: List<PdfHandle>,
                          horizontal: Boolean, across: Float, crossSize: Int, visiblePaper: Float,
-                         strokes: List<InkStroke>, ink: PdfInkSession, onNote: (String) -> Unit) {
+                         strokes: List<InkStroke>, ink: PdfInkSession,
+                         pageNumber: Offset?, onPageNumberBounds: (Rect?) -> Unit,
+                         onMovePageNumber: (Offset) -> Unit, onNote: (String) -> Unit) {
     val frame = images.frame(page, rotation)
     val ready = frame.size != null
     val pageInfo by produceState<PdfPageInfo?>(null, pdf, page, ready) {
@@ -108,5 +111,6 @@ internal fun PdfPageView(pdf: NativePdf, images: PdfPageImages, page: Int, width
                 }
             }
         }
+        if (pageNumber != null) PdfPageNumberBadge(page, width, height, pageNumber, onPageNumberBounds, onMovePageNumber)
     }
 }

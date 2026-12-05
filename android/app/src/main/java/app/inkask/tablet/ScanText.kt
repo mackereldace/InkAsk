@@ -63,3 +63,24 @@ internal fun JSONObject.ocrRange(start: Point?, end: Point?): PdfRange? {
     val order = minOf(first, last)..maxOf(first, last)
     return PdfRange(getInt("page"), order.joinToString(" ") { words[it].getString("text") }, order.map { bounds[it] })
 }
+
+
+internal fun JSONObject.useScannedPage(scan: JSONObject, original: JSONObject?) {
+    if (scan.optString("status") != "ready" || scan.optString("text").isBlank()) return
+    val page = scan.getInt("page")
+    val records = getJSONArray("pages")
+    val index = (0 until records.length()).firstOrNull { records.optJSONObject(it)?.optInt("page") == page }
+    val previous = index?.let(records::getJSONObject)
+    val native = previous?.optJSONObject("nativeTextLayer")
+        ?: previous?.takeIf { it.optString("source") == "native" && it.optString("status") == "ready" }
+        ?: original?.takeIf { it.optString("status") == "ready" }
+    native?.let { scan.put("nativeTextLayer", it) }
+    records.put(index ?: records.length(), scan)
+}
+
+internal fun JSONObject.restoreNativePageText(page: Int) {
+    val records = getJSONArray("pages")
+    val index = (0 until records.length()).firstOrNull { records.optJSONObject(it)?.optInt("page") == page } ?: return
+    val native = records.getJSONObject(index).optJSONObject("nativeTextLayer") ?: return
+    records.put(index, native)
+}

@@ -101,6 +101,13 @@ internal fun InkAsk(workspace: Workspace) {
         inkTool = tool
         readerLayout.edit().putString("ink-tool", tool.name).apply()
     }
+    var showPageNumbers by remember(readerLayout) {
+        mutableStateOf(readerLayout.getBoolean("show-page-numbers", false))
+    }
+    val changePageNumbers: (Boolean) -> Unit = { visible ->
+        showPageNumbers = visible
+        readerLayout.edit().putBoolean("show-page-numbers", visible).apply()
+    }
     var islandPosition by remember(readerLayout) {
         val edge = ReaderIslandEdge.entries.firstOrNull { it.name == readerLayout.getString("island-edge", null) }
             ?: ReaderIslandEdge.Bottom
@@ -239,6 +246,7 @@ internal fun InkAsk(workspace: Workspace) {
                         },
                         report = { trouble = it },
                         inkTool = inkTool, onInkTool = changeInkTool,
+                        showPageNumbers = showPageNumbers, onShowPageNumbers = changePageNumbers,
                         sidebar = readerSidebar,
                     )
                 }
