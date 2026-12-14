@@ -29,6 +29,20 @@ class PdfQuestionContextTest {
         assertEquals("扫描页的 OCR", pages.getValue(151).getString("text"))
     }
 
+    @Test fun prefetchOnlyUsesUserTextLeadingToTheSelectedAnswer() {
+        fun turn(id: String, role: String, content: String) = JSONObject()
+            .put("id", id).put("role", role).put("content", content)
+        val note = JSONObject().put("inheritedHistory", JSONArray(listOf(
+            turn("old", "user", "定理 2.4.15"), turn("prev", "assistant", "9.9.9")
+        ))).put("messages", JSONArray(listOf(
+            turn("q1", "user", "为什么？"), turn("a1", "assistant", "第 100 页"),
+            turn("q2", "user", "第 199 页"), turn("a2", "assistant", "第 200 页"),
+        )))
+        assertEquals(listOf("定理 2.4.15", "为什么？"), pdfReferenceHistory(note, "a1"))
+        assertEquals(listOf("定理 2.4.15", "为什么？", "第 199 页"), pdfReferenceHistory(note, null))
+        assertEquals(emptyList<String>(), pdfReferenceHistory(note, "deleted"))
+    }
+
     private fun page(number: Int, source: String, status: String, text: String) =
         JSONObject().put("page", number).put("source", source).put("status", status)
             .put("text", text).put("words", JSONArray())

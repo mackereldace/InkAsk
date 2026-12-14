@@ -32,10 +32,10 @@ export function context(input: string): string {
 }
 
 export function pdfReferences(input: string): string {
-  const { question: text, pages, anchor, quote, previousQuestion } = JSON.parse(input) as {
-    question: string; pages: PageText[]; anchor: number; quote?: string; previousQuestion?: string;
+  const { question: text, pages, anchor, quote, previousQuestions } = JSON.parse(input) as {
+    question: string; pages: PageText[]; anchor: number; quote?: string; previousQuestions?: string[];
   };
-  const question = referenceQuery(text, quote, previousQuestion);
+  const question = referenceQuery(text, quote, previousQuestions);
   const references = numberedReferences(question);
   return JSON.stringify({
     pages: explicitPageReferences(question),

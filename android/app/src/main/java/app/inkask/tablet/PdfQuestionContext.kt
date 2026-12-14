@@ -44,6 +44,18 @@ internal fun JSONObject.mergeNativePdfIndex(indexed: List<JSONObject>) {
 internal fun nearbyStatementPages(total: Int, anchor: Int): List<Int> =
     listOf(-1, -2, 1, -3, 2, 3).map { anchor + it }.filter { it in 1..total }
 
+// Mirror the branch snapshot used by the reading core. When a reader
+// branches from an older answer, later questions in that note do not apply.
+internal fun pdfReferenceHistory(note: JSONObject?, messageId: String?): List<String> {
+    if (note == null) return emptyList()
+    val messages = note.optJSONArray("messages").objects()
+    val end = if (messageId == null) messages.size else messages.indexOfFirst { it.optString("id") == messageId }
+    if (end < 0) return emptyList()
+    return (note.optJSONArray("inheritedHistory").objects() + messages.take(end))
+        .filter { it.optString("role") == "user" }
+        .map { it.optString("content") }.filter { it.isNotBlank() }.takeLast(4)
+}
+
 internal suspend fun preparePdfQuestionIndex(
     doc: Opened, workspace: Workspace, question: String, selectedPages: List<Int>,
     parentNoteId: String?, readerPage: Int, autoOcr: Boolean, branchQuote: String?, parentMessageId: String?,
@@ -85,12 +97,9 @@ internal suspend fun preparePdfQuestionIndex(
     }
 
     val quote = branchQuote ?: parent?.optString("branchQuote")
-    val previousQuestion = if (parentMessageId != null) {
-        parent?.optJSONArray("messages").objects().takeWhile { it.optString("id") != parentMessageId }
-    } else parent?.optJSONArray("inheritedHistory").objects()
-    val previousText = previousQuestion.lastOrNull { it.optString("role") == "user" }?.optString("content")
-    val reference = if (listOfNotNull(question, quote, previousText).any { it.any(Char::isDigit) })
-        workspace.core.pdfReferences(question, quote = quote, previousQuestion = previousText) else null
+    val previous = pdfReferenceHistory(parent, parentMessageId)
+    val reference = if ((listOfNotNull(question, quote) + previous).any { it.any(Char::isDigit) })
+        workspace.core.pdfReferences(question, quote = quote, previousQuestions = previous) else null
     val requested = reference?.getJSONArray("pages")?.let { array ->
         (0 until array.length()).mapNotNull { index ->
             array.optLong(index).takeIf { it in 1L..pdf.pageCount.toLong() }?.toInt()

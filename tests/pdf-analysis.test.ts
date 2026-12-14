@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildContext } from "../src/core/context";
 import { pageEvidenceBlocks } from "../src/core/evidence-blocks";
-import { referenceStatementPages, selectEvidence, statementLookup } from "../src/core/evidence-retrieval";
+import { referenceQuery, referenceStatementPages, selectEvidence, statementLookup } from "../src/core/evidence-retrieval";
 import { applicablePdfAnalysis, parsePdfAnalysis, pdfAnalysisPrompt } from "../src/core/pdf-analysis";
 import { DEFAULT_TEMPLATES } from "../src/core/templates";
 import type { Note, PageText, Project } from "../src/types";
@@ -191,6 +191,35 @@ describe("whole-page retrieval and OCR references", () => {
       template, question: "这又是为什么？" });
     expect(short.sources[1].page).toBe(150);
     expect(short.coverage).not.toContain("9.9.9");
+  });
+  it("follows a short chain of bare questions without searching generated replies", () => {
+    const inheritedHistory = [
+      { role: "user" as const, content: "请解释定理 2.4.15" },
+      { role: "assistant" as const, content: "比较 9.9.9" },
+      { role: "user" as const, content: "为什么？" },
+    ];
+    for (const question of ["为什么？", "如何证？", "请再解释一下", "Why?"]) {
+      const result = buildContext({ project, note: { ...note, inheritedHistory }, template, question });
+      expect(result.sources.map(s => s.page)).toEqual([152, 150, 151, 152]);
+      expect(result.coverage).not.toContain("9.9.9");
+    }
+  });
+  it("keeps the nearest explicit reference and stops at topic changes or the history limit", () => {
+    const initial = "定理 2.4.15";
+    const question = "怎么证明？";
+    expect(referenceQuery(question, "", [initial, "第 180 页", "为何？"])).toBe("第 180 页");
+    expect(referenceQuery(question, "", [initial, "什么是紧算子？"])).toBe(question);
+    expect(referenceQuery("其他空间的例子", "", [initial])).toBe("其他空间的例子");
+    expect(referenceQuery("为什么紧算子有界？", "", [initial])).toBe("为什么紧算子有界？");
+    expect(referenceQuery(question, "", [initial, "为何", "继续", "怎么理解", "为什么"])).toBe(question);
+    expect(referenceQuery("第 149 页", "第 150 页", [initial])).toBe("第 149 页");
+    expect(referenceQuery(question, "第 150 页", [initial])).toBe("第 150 页");
+  });
+  it("retains the complete anchor page alongside a three-page range", () => {
+    const book = { ...project, pages: [page(149, "引言"), ...project.pages] };
+    const result = buildContext({ project: book, note, template, question: "第 149 至 151 页" });
+    expect(result.sources.map(s => s.page)).toEqual([152, 149, 150, 151, 152]);
+    expect(result.sources.at(-1)?.text).toContain("验证逆命题");
   });
   it("finds the beginning of a selected proof continuation without an explicit number", () => {
     const onProof = { ...note, anchor: { page: 151, quote: "再由连续性", rects: [] } };

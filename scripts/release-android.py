@@ -133,8 +133,11 @@ class GitHub:
             "X-GitHub-Api-Version: 2022-11-28",
             "Accept: " + ("application/octet-stream" if download else "application/vnd.github+json"),
         ]
+        # A signed APK can take longer than five minutes on a home uplink.
+        # Keep metadata calls short and never replay a partially sent POST.
+        timeout = 1200 if upload else (420 if download else 180)
         args = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-sS",
-                "--connect-timeout", "15", "--max-time", "300" if upload else "180", "-H", "@-", "-X", method,
+                "--connect-timeout", "15", "--max-time", str(timeout), "-H", "@-", "-X", method,
                 "-w", "\n%{http_code}"]
         if method == "GET":
             args += ["--retry", "3", "--retry-delay", "2"]
@@ -146,11 +149,13 @@ class GitHub:
                 args += ["--data-binary", "@" + str(body)]
             if upload is not None:
                 headers.append("Content-Type: application/vnd.android.package-archive")
-                args += ["--data-binary", "@" + str(upload)]
+                # Keep the POST method above, but stream the file rather than
+                # buffering the entire APK into curl's request data.
+                args += ["--http1.1", "--upload-file", str(upload)]
             if download is not None:
                 args += ["--location", "--max-redirs", "3", "--output", str(download)]
             result = subprocess.run(args + [url], input="\n".join(headers) + "\n", text=True,
-                                    capture_output=True, timeout=550)
+                                    capture_output=True, timeout=timeout + 60 if upload else 550)
         require(result.returncode == 0, f"GitHub transport failed ({result.returncode}).")
         response, code = result.stdout.rsplit("\n", 1)
         if download is not None:
@@ -210,12 +215,14 @@ class GitHub:
             url = release["upload_url"].split("{", 1)[0]
             require(url == f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets",
                     "Unexpected release upload endpoint.")
+            print(f"{repo} {tag} uploading {apk_name} ({apk.stat().st_size} bytes).", flush=True)
             asset = self.request("POST", url + "?" + urlencode({"name": apk_name}), upload=apk)
         require(asset["state"] == "uploaded" and asset["size"] == apk.stat().st_size,
                 f"APK size or upload state differs for {tag}.")
         if asset.get("digest"):
             require(asset["digest"] == f"sha256:{digest}", f"Existing release asset differs for {tag}.")
         with TemporaryDirectory(prefix="inkask-apk-download-") as temp:
+            print(f"{repo} {tag} downloading APK for SHA-256 verification.", flush=True)
             downloaded = Path(temp) / apk_name
             self.request("GET", f"/releases/assets/{asset['id']}", download=downloaded)
             require(sha256(downloaded) == digest, f"Downloaded APK differs for {tag}.")

@@ -107,7 +107,7 @@ export function deduplicateEvidence(blocks: readonly EvidenceBlock[]): EvidenceB
 }
 
 const MAX_TARGETED_EVIDENCE = 6;
-const needsProof = /证明|推导|为什么|相比|比较|对比|区别|强在|弱在|更强|更弱|why|proof|prove|derive|compare|stronger|weaker|difference/i;
+const needsProof = /证明|推导|为什么|为何|为啥|怎么证|如何证|凭什么|相比|比较|对比|区别|强在|弱在|更强|更弱|why|proof|prove|derive|compare|stronger|weaker|difference/i;
 
 function numberedTargets(pages: readonly PageText[], question: string, anchor: number) {
   const references = numberedReferences(question);
@@ -160,18 +160,32 @@ function continuedParts(start: EvidenceBlock, matching: EvidenceBlock[]): Eviden
   return parts;
 }
 
-// A direct reference overrides inherited ones. Only carry over the last user turn
-// for anaphoric questions, never search arbitrary numbers in an entire answer.
-export function referenceQuery(question: string, quote?: string, previousQuestion?: string): string {
+// Bare follow-ups can omit both the number and a pronoun. Only look back
+// through consecutive user follow-ups, never through generated answer text.
+function continuesTopic(text: string): boolean {
+  if (/这|那|其(?:中|条件|证明|结论|假设|逆命题)|上面|前者|后者|刚才|上述|\b(it|that|this|above)\b/i.test(text)) return true;
+  const short = text.normalize("NFKC").toLowerCase().replace(/[\s?!.。…，,]+/gu, "");
+  return /^(?:请问|请)?(?:再)?(?:为什么|为啥|为何|凭什么|为什么成立|怎么证(?:明)?|如何证(?:明)?|证明一下|怎么理解|怎么推导|怎么来的|怎么得出|强在哪(?:里)?|弱在哪(?:里)?|有什么区别|具体点|详细点|解释一下|继续|举个例子)(?:呢|啊|吗)?$/.test(short)
+    || /^(?:why|how|howso|whyisthat|proveit|explain|pleaseexplain|gointodetail|continue)$/.test(short);
+}
+
+export function referenceQuery(question: string, quote?: string, previousQuestions: readonly string[] = []): string {
   const containsReference = (text: string) => explicitPageReferences(text).length || numberedReferences(text).length;
   if (containsReference(question)) return question;
   if (quote && containsReference(quote)) return quote;
-  if (previousQuestion && /这|那|其|上面|前者|后者|刚才|上述|\b(it|that|this|above)\b/i.test(question)) return previousQuestion;
+  if (continuesTopic(question)) {
+    for (const earlier of previousQuestions.slice(-4).reverse()) {
+      if (containsReference(earlier)) return earlier;
+      if (!continuesTopic(earlier)) break;
+    }
+  }
   return question;
 }
 
 export function targetedEvidence(project: Project, note: Note, question: string) {
-  const lookup = referenceQuery(question, note.branchQuote, note.inheritedHistory?.filter(m => m.role === "user").at(-1)?.content);
+  const previous = [...(note.inheritedHistory ?? []), ...(note.messages ?? [])]
+    .filter(m => m.role === "user" && m.content.trim()).map(m => m.content);
+  const lookup = referenceQuery(question, note.branchQuote, previous);
   const { pages: requested, truncated } = requestedPageRange(lookup);
   const targets = numberedTargets(project.pages, lookup, note.anchor.page);
   const missing: string[] = truncated ? ["指定页超过 6 页，本次只检索前 6 页"] : [];
@@ -278,7 +292,10 @@ export function selectEvidence(
     }
   }
   targeted.blocks.forEach(add);
-  if (selected.length >= MAX_EVIDENCE) return selected;
+  // Explicit references can fill the normal keyword quota. Retain the
+  // selection's full page when space remains, ahead of optional matches.
+  if (selected.length >= MAX_TARGETED_EVIDENCE ||
+      (selected.length >= MAX_EVIDENCE && selected.every(block => block.structure))) return selected;
 
   // A paragraph is a ranking hint, not a safe boundary for a mathematical argument.
   // Use the checked span if available, otherwise send the entire page as one unit.
