@@ -34,6 +34,7 @@ internal data class QuestionImage(val name: String, val bytes: ByteArray, val so
 
 internal class Workspace(private val context: Context) {
     val core = SharedReadingCore(context)
+    val ocr = PdfTextRecognition()
     private val root = File(context.filesDir, "inkask-native").apply { mkdirs() }
     private val projects = File(root, "projects").apply { mkdirs() }
     private val index = AtomicFile(File(root, "workspace.json"))
@@ -185,6 +186,7 @@ internal class Workspace(private val context: Context) {
         return File(projects, id)
     }
 
+    @Synchronized
     fun project(id: String): JSONObject = read(AtomicFile(File(projectDir(id), "project.json"))).also {
         check(it.has("document")) { "资料不存在。" }
     }

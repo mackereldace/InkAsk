@@ -90,24 +90,10 @@ internal fun InkAsk(workspace: Workspace) {
     var trouble by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var exportRequest by remember { mutableStateOf<Pair<String, ExportKind>?>(null) }
-    var showSettings by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf<SettingsSection?>(null) }
     var profile by remember { mutableStateOf(model.active()) }
     val readerLayout = remember(context) { context.getSharedPreferences("reader-layout", Context.MODE_PRIVATE) }
-    var inkTool by remember(readerLayout) {
-        val saved = readerLayout.getString("ink-tool", null)
-        mutableStateOf(PdfInkTool.entries.firstOrNull { it.name == saved } ?: PdfInkTool.Pen)
-    }
-    val changeInkTool: (PdfInkTool) -> Unit = { tool ->
-        inkTool = tool
-        readerLayout.edit().putString("ink-tool", tool.name).apply()
-    }
-    var showPageNumbers by remember(readerLayout) {
-        mutableStateOf(readerLayout.getBoolean("show-page-numbers", false))
-    }
-    val changePageNumbers: (Boolean) -> Unit = { visible ->
-        showPageNumbers = visible
-        readerLayout.edit().putBoolean("show-page-numbers", visible).apply()
-    }
+    val preferences = remember(readerLayout) { ReaderPreferences(readerLayout) }
     var islandPosition by remember(readerLayout) {
         val edge = ReaderIslandEdge.entries.firstOrNull { it.name == readerLayout.getString("island-edge", null) }
             ?: ReaderIslandEdge.Bottom
@@ -239,14 +225,13 @@ internal fun InkAsk(workspace: Workspace) {
                         },
                         openDrawer = { drawer = true },
                         openLibrary = { showLibrary(null) },
-                        openSettings = { showSettings = true },
+                        openSettings = { settings = it },
                         export = { kind ->
                             exportRequest = document.item.id to kind
                             export.launch(document.item.name.substringBeforeLast('.') + kind.suffix)
                         },
                         report = { trouble = it },
-                        inkTool = inkTool, onInkTool = changeInkTool,
-                        showPageNumbers = showPageNumbers, onShowPageNumbers = changePageNumbers,
+                        preferences = preferences,
                         sidebar = readerSidebar,
                     )
                 }
@@ -256,7 +241,7 @@ internal fun InkAsk(workspace: Workspace) {
             drawer, busy, modelConfigured = profile != null, onDismiss = { drawer = false },
             onHome = { query = ""; showLibrary(null) },
             openPdf = addPdf, importArchive = importArchive, openSample = openSample,
-            openSettings = { showSettings = true; drawer = false },
+            openSettings = { settings = SettingsSection.Reading; drawer = false },
         ) else ReaderSidebar(
             drawer, library, document.item.id, readerHistory, busy, workspace, onDismiss = { drawer = false },
             onDocument = { item -> openReaderDocument(item, keepSidebar = true) },
@@ -281,13 +266,27 @@ internal fun InkAsk(workspace: Workspace) {
             onContinue = { splitUpgrade = null; drawer = false },
         )
     }
-    if (showSettings) {
+    settings?.let { initialSection ->
         val document = opened
         val templates = document?.let { model.templates(it.project) }.orEmpty()
         val storage by produceState<LocalStorage?>(null, library) {
             value = withContext(Dispatchers.IO) { runCatching { workspace.storage() }.getOrNull() }
         }
-        ModelSettings(model, profile, templates, saveTemplate = { id, name, body, copy ->
+        ModelSettings(model, profile, templates, preferences, initialSection, readingOptions = {
+            var preview by remember { mutableStateOf(false) }
+            Row(Modifier.fillMaxWidth().clickable { preview = true }.padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("追问自动分屏", fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                    Text("打开便签时，对照原文或上层回答。", color = Muted, fontSize = 13.sp)
+                }
+                Text("Pro", Modifier.background(PaleGreen, ControlShape).padding(horizontal = 10.dp, vertical = 4.dp),
+                    color = Green, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Icon(painterResource(R.drawable.inkask_ic_chevron_right), null, Modifier.size(18.dp), tint = Muted)
+            }
+            if (preview) SplitUpgradeDialog(SplitUpgradePrompt(true, null),
+                onDismiss = { preview = false }, onContinue = { preview = false })
+        }, saveTemplate = { id, name, body, copy ->
             if (document != null) act {
                 val project = withContext(Dispatchers.IO) {
                     workspace.update(document.item.id) { current ->
@@ -304,7 +303,7 @@ internal fun InkAsk(workspace: Workspace) {
                 }
                 opened = document.copy(project = project)
             }
-        }, storage = storage, onChange = { profile = model.active() }, close = { showSettings = false })
+        }, storage = storage, onChange = { profile = model.active() }, close = { settings = null })
     }
 }
 

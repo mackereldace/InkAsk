@@ -4,7 +4,9 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -82,6 +84,30 @@ internal fun PdfAnalysisDialog(
     current: Int, total: Int, profile: ModelProfile?, onDismiss: () -> Unit,
     configure: () -> Unit, start: (IntRange, Boolean) -> Unit,
 ) {
+    PdfRangeDialog(
+        "AI 解析 PDF", current, total, onDismiss, start,
+        description = if (profile?.images == true)
+                    "使用 ${profile.model} 对照所选页的原图和文字层，标注结构并校订文字。每次请求包含目标页和相邻页的图片。"
+                else "启用模型的图片输入后，就能对照页图和文字层进行解析。",
+        repeatLabel = "重新分析已有结果的页", startLabel = "开始解析",
+        configure = configure.takeUnless { profile?.images == true },
+    )
+}
+
+@Composable
+internal fun PdfScanDialog(current: Int, total: Int, dismiss: () -> Unit, start: (IntRange, Boolean) -> Unit) {
+    PdfRangeDialog(
+        "批量 OCR", current, total, dismiss, start,
+        description = "在本机逐页识别并保存，保留手动校对过的页面。可从圆盘随时停止。",
+        repeatLabel = "也重新识别已有文字的页面", startLabel = "开始识别",
+    )
+}
+
+@Composable
+private fun PdfRangeDialog(
+    title: String, current: Int, total: Int, onDismiss: () -> Unit, start: (IntRange, Boolean) -> Unit,
+    description: String, repeatLabel: String, startLabel: String, configure: (() -> Unit)? = null,
+) {
     var beginning by remember { mutableStateOf(current.toString()) }
     var ending by remember { mutableStateOf(current.toString()) }
     var repeat by remember { mutableStateOf(false) }
@@ -90,12 +116,10 @@ internal fun PdfAnalysisDialog(
     val range = if (from != null && to != null && from in 1..total && to in from..total) from..to else null
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("AI 解析 PDF") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(if (profile?.images == true)
-                    "使用 ${profile.model} 对照所选页的原图和文字层，标注结构并校订文字。每次请求包含目标页和相邻页的图片。"
-                else "启用模型的图片输入后，就能对照页图和文字层进行解析。")
+                Text(description)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(beginning, { beginning = it }, Modifier.weight(1f), label = { Text("起始页") },
                         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
@@ -103,17 +127,21 @@ internal fun PdfAnalysisDialog(
                         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(repeat, { repeat = it })
-                    Text("重新分析已有结果的页", fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
+                    Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(repeat, role = Role.Checkbox,
+                        onValueChange = { repeat = it }), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Checkbox(repeat, null)
+                        Text(repeatLabel, fontSize = 13.sp)
+                    }
                     TextButton(onClick = { beginning = "1"; ending = total.toString() }) { Text("整份 PDF") }
                 }
                 if (range != null) Text("所选范围共 ${range.last - range.first + 1} 页", color = Muted, fontSize = 12.sp)
+                else Text("请填写 1 至 $total 的页码，结束页不能早于起始页。", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             }
         },
         confirmButton = {
-            if (profile?.images == true) {
-                TextButton(enabled = range != null, onClick = { range?.let { start(it, repeat) } }) { Text("开始解析") }
+            if (configure == null) {
+                TextButton(enabled = range != null, onClick = { range?.let { start(it, repeat) } }) { Text(startLabel) }
             } else TextButton(onClick = configure) { Text("模型设置") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },

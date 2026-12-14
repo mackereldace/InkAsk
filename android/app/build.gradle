@@ -34,8 +34,8 @@ android {
         applicationId = 'app.inkask.tablet'
         minSdk = 31
         targetSdk = 36
-        versionCode = 52
-        versionName = '0.4.45'
+        versionCode = 53
+        versionName = '0.4.46'
     }
 
     sourceSets {

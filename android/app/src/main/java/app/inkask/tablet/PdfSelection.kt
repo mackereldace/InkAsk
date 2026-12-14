@@ -125,10 +125,12 @@ internal fun Modifier.pdfSelectionGestures(
     handles: List<PdfHandle>,
     onZoomStart: (Offset) -> Unit, onZoom: (Float, Offset) -> Unit,
     canPanAcross: () -> Boolean, onPanAcross: (Float) -> Float, onDoubleTap: (Offset) -> Unit,
+    resolveText: suspend (List<Int>) -> Map<Int, JSONObject>,
     onLink: (Int) -> Unit, onPreview: (PdfSelection?) -> Unit, onSelect: (PdfSelection, Offset) -> Unit, report: (String) -> Unit,
 ): Modifier {
     val viewport = remember(scroll) { PdfViewport() }
     val pageRecords by rememberUpdatedState(pages)
+    val resolve by rememberUpdatedState(resolveText)
     val paint by rememberUpdatedState(onPreview)
     val deliver by rememberUpdatedState(onSelect)
     val showError by rememberUpdatedState(report)
@@ -358,13 +360,13 @@ internal fun Modifier.pdfSelectionGestures(
                     lastTapTime = 0L
                     var pointer = down.position
                     resolving?.cancel()
-                    val records = pageRecords
                     val wholePages = mutableMapOf<Int, PdfRange?>()
                     val endpoints = if (textMode) Channel<PdfEndpoint>(Channel.CONFLATED) else null
                     val preview = if (endpoints != null) scope.launch {
                         for (end in endpoints) {
                             val result = try {
-                                withContext(Dispatchers.IO) { pdf.selectPages(start, end, records, wholePages) }
+                                val latest = pageRecords
+                                withContext(Dispatchers.IO) { pdf.selectPages(start, end, latest, wholePages) }
                             } catch (error: CancellationException) { throw error }
                             catch (_: Exception) { null }
                             paint(result)
@@ -426,8 +428,18 @@ internal fun Modifier.pdfSelectionGestures(
                     resolving = scope.launch {
                         try {
                             preview?.join()
-                            val selection = withContext(Dispatchers.IO) { pdf.selectPages(start, end, records, wholePages) }
+                            // A long press may begin before indexing or an idle OCR pass finishes.
+                            // Resolve only when committing a gesture, never for each preview frame.
+                            val range = minOf(start.page, end.page)..maxOf(start.page, end.page)
+                            val missing = (listOf(start.page, end.page).asSequence() + range.asSequence())
+                                .distinct().filter { pageRecords[it].needsLocalOcr() }.take(3).toList()
+                            val latest = if (missing.isEmpty()) pageRecords else resolve(missing)
+                            missing.forEach(wholePages::remove)
+                            val selection = withContext(Dispatchers.IO) { pdf.selectPages(start, end, latest, wholePages) }
                             if (selection != null) deliver(selection, position)
+                            else if (missing.isNotEmpty() && latest[start.page].needsLocalOcr()) {
+                                showError("选区暂无可用文字，可用圆盘中的 OCR 或切换到框选。")
+                            }
                         } catch (error: CancellationException) { throw error }
                         catch (error: Exception) { showError(error.message ?: "选区无法读取。") }
                     }

@@ -1,6 +1,7 @@
 package app.inkask.tablet
 
 import android.graphics.RectF
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import kotlin.coroutines.coroutineContext
@@ -30,6 +31,7 @@ internal fun JSONObject.mergeNativePdfIndex(indexed: List<JSONObject>) {
         val previous = records.getJSONObject(position)
         if (!previous.needsNativePdfIndex() ||
             (previous.missingNativeTextBounds() && (page.optString("status") != "ready" || page.missingNativeTextBounds()))) continue
+        if (previous.optBoolean("preferNativeText")) page.put("preferNativeText", true)
         if (previous.optString("text") == page.optString("text")) {
             previous.currentPdfAnalysis()?.let { page.put("analysis", it) }
         }
@@ -37,23 +39,29 @@ internal fun JSONObject.mergeNativePdfIndex(indexed: List<JSONObject>) {
     }
 }
 
+// For a backward reference, check the two preceding pages before spending the
+// small per-question OCR allowance on the following pages.
+internal fun nearbyStatementPages(total: Int, anchor: Int): List<Int> =
+    listOf(-1, -2, 1, -3, 2, 3).map { anchor + it }.filter { it in 1..total }
+
 internal suspend fun preparePdfQuestionIndex(
-    pdf: NativePdf, core: SharedReadingCore, project: JSONObject, question: String,
-    selectedPages: List<Int>, parentNoteId: String?, readerPage: Int,
+    doc: Opened, workspace: Workspace, question: String, selectedPages: List<Int>,
+    parentNoteId: String?, readerPage: Int, autoOcr: Boolean, branchQuote: String?, parentMessageId: String?,
 ): List<JSONObject> {
-    if (!pdf.canSelectText) return emptyList()
-    val savedAnchor = parentNoteId?.let { id ->
-        project.optJSONArray("notes").objects().firstOrNull { it.optString("id") == id }?.optJSONObject("anchor")
+    val pdf = doc.pdf
+    val project = workspace.project(doc.item.id)
+    val parent = parentNoteId?.let { id ->
+        project.optJSONArray("notes").objects().firstOrNull { it.optString("id") == id }
     }
+    val savedAnchor = parent?.optJSONObject("anchor")
     val anchors = selectedPages.ifEmpty {
-        savedAnchor?.optJSONArray("fragments").objects().map { it.optInt("page") }.ifEmpty {
-            listOf(savedAnchor?.optInt("page", readerPage) ?: readerPage)
-        }
+        savedAnchor?.anchorParts().orEmpty().map { it.optInt("page") }
     }.filter { it in 1..pdf.pageCount }.ifEmpty { listOf(readerPage) }
     val indexed = project.getJSONArray("pages").objects().associateBy { it.getInt("page") }.toMutableMap()
     val fresh = mutableListOf<JSONObject>()
     val attempted = mutableSetOf<Int>()
     suspend fun read(numbers: Iterable<Int>) {
+        if (!pdf.canSelectText) return
         for (page in numbers) {
             coroutineContext.ensureActive()
             if (page !in 1..pdf.pageCount || !attempted.add(page) || indexed[page]?.needsNativePdfIndex() == false) continue
@@ -63,16 +71,50 @@ internal suspend fun preparePdfQuestionIndex(
             if (old == null || !old.missingNativeTextBounds()) indexed[page] = next
         }
     }
+    val scanned = mutableSetOf<Int>()
+    suspend fun recognize(number: Int): Boolean {
+        if (!autoOcr || number !in 1..pdf.pageCount || !indexed[number].needsLocalOcr() || !scanned.add(number)) return false
+        coroutineContext.ensureActive()
+        val result = try {
+            workspace.ocr.recognize(workspace, doc, number, force = false)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { return false }
+        val record = result.project.pageRecord(number) ?: return false
+        indexed[number] = record
+        return record.optString("status") == "ready"
+    }
 
-    val reference = if (question.any(Char::isDigit)) core.pdfReferences(question) else null
-    reference?.getJSONArray("pages")?.let { array -> read(List(array.length()) { array.getInt(it) }) }
-    read(priorityPdfPages(pdf.pageCount, anchors.take(2)))
+    val quote = branchQuote ?: parent?.optString("branchQuote")
+    val previousQuestion = if (parentMessageId != null) {
+        parent?.optJSONArray("messages").objects().takeWhile { it.optString("id") != parentMessageId }
+    } else parent?.optJSONArray("inheritedHistory").objects()
+    val previousText = previousQuestion.lastOrNull { it.optString("role") == "user" }?.optString("content")
+    val reference = if (listOfNotNull(question, quote, previousText).any { it.any(Char::isDigit) })
+        workspace.core.pdfReferences(question, quote = quote, previousQuestion = previousText) else null
+    val requested = reference?.getJSONArray("pages")?.let { array ->
+        (0 until array.length()).mapNotNull { index ->
+            array.optLong(index).takeIf { it in 1L..pdf.pageCount.toLong() }?.toInt()
+        }
+    }.orEmpty()
+    read(requested + anchors + priorityPdfPages(pdf.pageCount, anchors.take(2)))
+    for (number in (requested + anchors.take(2)).distinct()) recognize(number)
     if (reference?.optBoolean("numbered") == true) {
-        val plan = core.pdfReferences(question, indexed.values, anchors.first()).getJSONArray("statements")
-        read((0 until plan.length()).flatMap { index ->
-            val page = plan.getInt(index)
-            listOf(page, page + 1)
-        })
+        fun lookup() = workspace.core.pdfReferences(reference.getString("query"), indexed.values, anchors.first())
+        var plan = lookup()
+        // Several statements can share one page. A distinct page count cannot
+        // tell us whether any of the requested numbers still needs OCR.
+        if (autoOcr && plan.getBoolean("unresolved")) {
+            val nearby = nearbyStatementPages(pdf.pageCount, anchors.first())
+                .filter { it !in scanned && indexed[it].needsLocalOcr() }.take(4)
+            for (number in nearby) {
+                if (recognize(number)) plan = lookup()
+                if (!plan.getBoolean("unresolved")) break
+            }
+        }
+        val located = plan.getJSONArray("statements")
+        val continuations = List(located.length()) { located.getInt(it) + 1 }.filter { it <= pdf.pageCount }
+        read(continuations)
+        for (number in continuations) recognize(number)
     }
     return fresh
 }

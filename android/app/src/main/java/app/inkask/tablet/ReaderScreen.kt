@@ -74,13 +74,14 @@ private data class PdfZoomPivot(
 internal fun ReaderScreen(
     doc: Opened, workspace: Workspace, model: ReadingModel, profile: ModelProfile?, drawerOpen: Boolean,
     islandPosition: ReaderIslandPosition, onMoveIsland: (ReaderIslandPosition) -> Unit,
-    openDrawer: () -> Unit, openLibrary: () -> Unit, openSettings: () -> Unit,
+    openDrawer: () -> Unit, openLibrary: () -> Unit, openSettings: (SettingsSection) -> Unit,
     export: (ExportKind) -> Unit, report: (String) -> Unit,
-    inkTool: PdfInkTool, onInkTool: (PdfInkTool) -> Unit,
-    showPageNumbers: Boolean, onShowPageNumbers: (Boolean) -> Unit,
+    preferences: ReaderPreferences,
     sidebar: ReaderSidebarSession,
 ) {
     val scope = rememberCoroutineScope()
+    val showPageNumbers = preferences.pageNumbers
+    val autoOcr = preferences.autoOcr
     val pdf = doc.pdf
     val initial = doc.project.getJSONObject("view")
     var project by remember(doc.project) { mutableStateOf(doc.project) }
@@ -103,6 +104,10 @@ internal fun ReaderScreen(
     val replies = remember { mutableStateMapOf<String, String>() }
     val requests = remember { mutableStateMapOf<String, Job>() }
     var scanning by remember { mutableStateOf<Job?>(null) }
+    var reviewPage by remember { mutableStateOf<JSONObject?>(null) }
+    var scanDialog by remember { mutableStateOf(false) }
+    var scanProgress by remember { mutableStateOf("") }
+    var recognizingPage by remember { mutableStateOf<Int?>(null) }
     var analyzing by remember { mutableStateOf<Job?>(null) }
     var analysisProgress by remember { mutableStateOf("") }
     var analysisDialog by remember { mutableStateOf(false) }
@@ -152,8 +157,9 @@ internal fun ReaderScreen(
         }
     }
     val ink = remember(pdf) { PdfInkSession() }
-    val pendingInk = remember(pdf) { mutableStateListOf<PdfInkEdit>() }
-    val inkWrites = remember(pdf) { Mutex() }
+    val journal = remember(pdf) { InkJournal() }
+    val pendingInk = journal.pending
+    val inkWrites = journal.writes
     val inkData = project.optJSONObject("ink")
     val savedInk = remember(inkData) { inkData.inkPages(pdf.pageCount) }
     fun pageStrokes(number: Int): List<InkStroke> {
@@ -161,7 +167,8 @@ internal fun ReaderScreen(
         for (edit in pendingInk) if (edit.page == number) strokes = strokes.afterInkEdit(edit)
         return strokes
     }
-    fun saveInk(edit: PdfInkEdit) {
+    fun saveInk(edit: PdfInkEdit, record: Boolean = true) {
+        if (record) journal.record(edit, pageStrokes(edit.page))
         pendingInk.add(edit)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -174,7 +181,7 @@ internal fun ReaderScreen(
                     }
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (_: Exception) { report("无法保存手写笔迹。") }
+            catch (_: Exception) { journal.clear(); report("无法保存手写笔迹。") }
             finally { pendingInk.remove(edit) }
         }
     }
@@ -245,6 +252,29 @@ internal fun ReaderScreen(
         catch (_: Exception) { report("无法保存 PDF 文本索引。") }
     }
 
+    // Only the largest visible page of a stationary PDF is eligible for background OCR.
+    // A rapid swipe must not queue work for every page it crosses.
+    LaunchedEffect(pdf, scroll, noteId, autoOcr, scanning, analyzing) {
+        if (!autoOcr || noteId != null || scanning != null || analyzing != null) return@LaunchedEffect
+        snapshotFlow {
+            val layout = scroll.layoutInfo
+            if (scroll.isScrollInProgress) null else layout.visibleItemsInfo.maxByOrNull { item ->
+                minOf(item.offset + item.size, layout.viewportEndOffset) - maxOf(item.offset, layout.viewportStartOffset)
+            }?.index?.plus(1)
+        }.collectLatest { number ->
+            if (number == null) return@collectLatest
+            delay(650)
+            if (!latestIndexedPages[number].needsLocalOcr()) return@collectLatest
+            recognizingPage = number
+            try {
+                val result = workspace.ocr.recognize(workspace, doc, number, force = false)
+                if (result.updated) publishProject(result.project)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { report("第 $number 页自动识别失败，可在圆盘中手动 OCR。") }
+            finally { recognizingPage = null }
+        }
+    }
+
     fun go(target: Int, offset: Int = 0) {
         val next = target.coerceIn(1, pdf.pageCount)
         zoomPadding = null
@@ -308,7 +338,7 @@ internal fun ReaderScreen(
             AnswerRetry(last.getString("id"), last.optLong("createdAt")).takeIf { it.matches(last) } ?: return
         } else null
         val configured = profile
-        if (!saveOnly && configured == null) { openSettings(); return }
+        if (!saveOnly && configured == null) { openSettings(SettingsSection.Model); return }
         val range = selected.range
         val needsImage = range?.quote?.isBlank() == true
         val captures = if (screenshot || needsImage) range?.fragments.orEmpty() else emptyList()
@@ -342,9 +372,10 @@ internal fun ReaderScreen(
                         val (name, bytes) = workspace.readImage(uri)
                         QuestionImage(name, bytes)
                     } + attachedPages.map { number -> pdf.questionPageImage(number, captureRotation) }
-                    val indexed = if (!saveOnly && !retry && pdf.canSelectText) {
-                        preparePdfQuestionIndex(pdf, workspace.core, workspace.project(doc.item.id), text,
-                            range?.fragments.orEmpty().map { it.page }, existingId ?: selected.answer?.noteId, readerPage)
+                    val indexed = if (!saveOnly && !retry && (pdf.canSelectText || autoOcr)) {
+                        preparePdfQuestionIndex(doc, workspace, text, range?.fragments.orEmpty().map { it.page },
+                            existingId ?: selected.answer?.noteId, readerPage, autoOcr,
+                            selected.answer?.quote?.quote, selected.answer?.messageId)
                     } else emptyList()
                     var draft: RequestDraft? = null
                     val updated = workspace.updateWithImages(doc.item.id, files, skip = {
@@ -489,27 +520,52 @@ internal fun ReaderScreen(
         pending.start()
     }
 
-    fun recognizePage() {
+    fun recognizePages(range: IntRange, force: Boolean) {
         if (scanning != null || analyzing != null) return
-        val target = page
-        scanning = scope.launch {
-            try {
-                val text = scanPage(pdf, target)
-                if (text.optString("status") != "ready" || text.optString("text").isBlank()) {
-                    report("本页未识别到文字，已保留现有文字层。")
-                    return@launch
-                }
-                val original = if (pdf.canSelectText) withContext(Dispatchers.IO) {
-                    runCatching { pdf.index(target) }.getOrNull()
-                } else null
-                publishProject(withContext(Dispatchers.IO) {
-                    workspace.update(doc.item.id) { current -> current.useScannedPage(text, original) }
-                })
-                report("第 $target 页 OCR 完成。")
-            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
-            catch (_: Exception) { report("本页识别失败。") }
-            finally { scanning = null }
+        scanDialog = false
+        if (range.first == range.last && pages[range.first]?.has("ocrOriginal") == true) {
+            report("本页已手动校对。如需重新识别，请先在校对中恢复原稿并保存。")
+            return
         }
+        report("")
+        val batch = scope.launch(start = CoroutineStart.LAZY) {
+            var updated = 0
+            var failed = 0
+            val count = range.last - range.first + 1
+            try {
+                for ((index, number) in range.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    if (index % 24 == 23) kotlinx.coroutines.yield()
+                    scanProgress = "${index + 1}/$count"
+                    // A batch over an already indexed book should not open and parse
+                    // the whole project again just to skip each healthy page.
+                    val known = latestIndexedPages[number]
+                    if (known?.has("ocrOriginal") == true || (!force && !known.needsLocalOcr())) continue
+                    try {
+                        val result = workspace.ocr.recognize(workspace, doc, number, force)
+                        if (result.updated) {
+                            updated++
+                            publishProject(result.project)
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                    catch (_: Exception) { failed++ }
+                }
+                report(when {
+                    count == 1 && failed > 0 -> "第 ${range.first} 页识别失败。"
+                    count == 1 && updated > 0 -> "第 ${range.first} 页 OCR 完成。"
+                    count == 1 && force -> "本页未识别到文字，已保留现有文字层。"
+                    else -> "OCR 完成，更新 $updated 页，跳过 ${count - updated - failed} 页，失败 $failed 页。"
+                })
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (scanProgress.isNotBlank() && count > 1) report("已停止 OCR，已保存 $updated 页。")
+                throw cancelled
+            } finally {
+                scanning = null
+                scanProgress = ""
+            }
+        }
+        scanning = batch
+        batch.start()
     }
 
     fun restorePageText() {
@@ -749,7 +805,7 @@ internal fun ReaderScreen(
                 val pager = Modifier.fillMaxWidth().weight(1f).clipToBounds()
                     .onGloballyPositioned { viewportCoordinates = it }.onSizeChanged { viewportSize = it }
                     .pdfInkInput(
-                        ink, inkTool, pageLayouts, pageNumberBounds, { viewportCoordinates }, { number -> pageStrokes(number) },
+                        ink, preferences, pageLayouts, pageNumberBounds, { viewportCoordinates }, { number -> pageStrokes(number) },
                         onBegin = {
                             selection = null
                             scroll.stopScroll(MutatePriority.UserInput)
@@ -776,6 +832,14 @@ internal fun ReaderScreen(
                     onLink = { target ->
                         selection = null
                         turnPage(target)
+                    },
+                    resolveText = { missing ->
+                        if (autoOcr) for (number in missing) {
+                            if (!latestIndexedPages[number].needsLocalOcr()) continue
+                            val result = workspace.ocr.recognize(workspace, doc, number, force = false)
+                            publishProject(result.project)
+                        }
+                        project.getJSONArray("pages").objects().associateBy { it.getInt("page") }
                     },
                     onPreview = { draggingSelection = it; if (it != null) { selection = null; located = null } },
                     onSelect = { range, position -> selection = QuestionSelection(range, location = position); located = null },
@@ -825,7 +889,7 @@ internal fun ReaderScreen(
                     }
                 }
                 ReaderButton(
-                    "阅读工具", R.drawable.inkask_ic_ellipsis, active = scanning != null || analyzing != null,
+                    "阅读工具", R.drawable.inkask_ic_ellipsis, active = scanning != null || recognizingPage != null || analyzing != null,
                     modifier = Modifier.onGloballyPositioned { toolsAnchor = it.boundsInWindow() },
                 ) { toolsMenu = true }
             }
@@ -860,7 +924,7 @@ internal fun ReaderScreen(
                         request(selected, question, task, screenshot, externalImages = images,
                             templateId = template?.getString("id"), saveOnly = save, retainedImages = retained, attachedPages = attachedPages)
                     },
-                    settings = openSettings, report = report)
+                    settings = { openSettings(SettingsSection.Model) }, report = report)
             }
         }
         val readingTools: @Composable (Rect?, Boolean, () -> Unit) -> Unit = { anchor, vertical, dismissTools ->
@@ -870,7 +934,7 @@ internal fun ReaderScreen(
                 listOf(
                     ReaderWheelAction("页码", R.drawable.inkask_ic_list,
                         if (showPageNumbers) "隐藏页内页码" else "显示页内页码", active = showPageNumbers) {
-                        onShowPageNumbers(!showPageNumbers)
+                        preferences.displayNumbers(!showPageNumbers)
                     },
                     ReaderWheelAction("拼接", if (horizontal) R.drawable.inkask_ic_rows else R.drawable.inkask_ic_columns,
                         "切换为$direction") {
@@ -888,7 +952,7 @@ internal fun ReaderScreen(
                     ReaderWheelAction(if (scanning != null) "停止" else "OCR",
                         if (scanning != null) R.drawable.inkask_ic_close else R.drawable.inkask_ic_scan,
                         if (scanning != null) "取消识别" else "强制 OCR 本页", enabled = analyzing == null) {
-                        if (scanning != null) scanning?.cancel() else recognizePage()
+                        if (scanning != null) scanning?.cancel() else recognizePages(page..page, force = true)
                         dismissTools()
                     },
                 )
@@ -911,8 +975,23 @@ internal fun ReaderScreen(
                 resetZoom = {
                     if (answerPosition == null) fitPage() else answerScales[answerPosition] = 1f
                 },
-                dismiss = dismissTools, actions = actions, inkTool = inkTool, selectInk = onInkTool,
+                dismiss = dismissTools, actions = actions, preferences = preferences, journal = journal,
+                replay = { edit ->
+                    saveInk(edit, record = false)
+                    if (scroll.layoutInfo.visibleItemsInfo.none { it.index == edit.page - 1 }) turnPage(edit.page)
+                },
             ) {
+                if (scanning != null) {
+                    ReaderToolAction("OCR $scanProgress · 停止", R.drawable.inkask_ic_close) {
+                        scanning?.cancel()
+                        dismissTools()
+                    }
+                } else if (!isAnswer) {
+                    ReaderToolAction("批量 OCR…", R.drawable.inkask_ic_scan, enabled = analyzing == null) {
+                        scanDialog = true
+                        dismissTools()
+                    }
+                }
                 if (analyzing != null) {
                     ReaderToolAction("AI 解析 $analysisProgress · 停止", R.drawable.inkask_ic_close) {
                         analyzing?.cancel()
@@ -925,7 +1004,16 @@ internal fun ReaderScreen(
                     }
                 }
                 if (!isAnswer) {
-                    if (pages[page]?.has("nativeTextLayer") == true) ReaderToolAction(
+                    val current = pages[page]
+                    if (current?.optString("source") == "ocr" && current.optString("status") == "ready") {
+                        ReaderToolAction("校对本页 OCR", R.drawable.inkask_ic_text_cursor,
+                            enabled = scanning == null && analyzing == null) {
+                            reviewPage = current
+                            dismissTools()
+                        }
+                    }
+                    if (current?.optJSONObject("nativeTextLayer")?.optString("source") == "native" &&
+                        !current.has("ocrOriginal")) ReaderToolAction(
                         "使用原文字层", R.drawable.inkask_ic_text_cursor, enabled = scanning == null && analyzing == null,
                     ) {
                         restorePageText()
@@ -942,7 +1030,7 @@ internal fun ReaderScreen(
                 }
                 ReaderToolsMore(
                     { kind -> dismissTools(); export(kind) },
-                    { dismissTools(); openSettings() }, { dismissTools(); openLibrary() },
+                    { dismissTools(); openSettings(SettingsSection.Reading) }, { dismissTools(); openLibrary() },
                 )
             }
         }
@@ -1025,9 +1113,17 @@ internal fun ReaderScreen(
         )
     }
 
+    reviewPage?.let { record ->
+        OcrReviewDialog(doc, workspace, record, onChange = { next ->
+            publishProject(next)
+            selection = null
+            located = null
+        }, close = { reviewPage = null })
+    }
+    if (scanDialog) PdfScanDialog(page, pdf.pageCount, dismiss = { scanDialog = false }, start = ::recognizePages)
     if (analysisDialog) PdfAnalysisDialog(page, pdf.pageCount, profile,
         onDismiss = { analysisDialog = false },
-        configure = { analysisDialog = false; openSettings() },
+        configure = { analysisDialog = false; openSettings(SettingsSection.Model) },
         start = ::analyzeRange,
     )
     if (analysisOutline) PdfAnalysisOutlineDialog(pages, navigate = { target ->

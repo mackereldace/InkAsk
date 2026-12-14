@@ -2,7 +2,7 @@ import { exportMarkdown } from "../src/core/archive.js";
 import { createBranch } from "../src/core/branches.js";
 import { prepareCitationMarkdown } from "../src/core/citation-markdown.js";
 import { buildContext } from "../src/core/context.js";
-import { referenceStatementPages } from "../src/core/evidence-retrieval.js";
+import { referenceQuery, statementLookup } from "../src/core/evidence-retrieval.js";
 import { explicitPageReferences, numberedReferences } from "../src/core/pdf-references.js";
 import { parsePdfAnalysis, pdfAnalysisPrompt } from "../src/core/pdf-analysis.js";
 import { canMoveFolder, topLevelMoveItems, type LibraryItemRef } from "../src/core/library.js";
@@ -32,11 +32,16 @@ export function context(input: string): string {
 }
 
 export function pdfReferences(input: string): string {
-  const { question, pages, anchor } = JSON.parse(input) as { question: string; pages: PageText[]; anchor: number };
+  const { question: text, pages, anchor, quote, previousQuestion } = JSON.parse(input) as {
+    question: string; pages: PageText[]; anchor: number; quote?: string; previousQuestion?: string;
+  };
+  const question = referenceQuery(text, quote, previousQuestion);
+  const references = numberedReferences(question);
   return JSON.stringify({
     pages: explicitPageReferences(question),
-    numbered: numberedReferences(question).length > 0,
-    statements: referenceStatementPages(pages, question, anchor),
+    numbered: references.length > 0,
+    query: question,
+    ...statementLookup(pages, question, anchor),
   });
 }
 

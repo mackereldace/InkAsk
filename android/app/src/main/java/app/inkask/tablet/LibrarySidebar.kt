@@ -65,8 +65,8 @@ internal fun LibrarySidebar(
             SidebarRow("打开示例资料", R.drawable.inkask_ic_book_open, enabled = !busy, action = openSample)
             HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Line)
             SidebarRow(
-                "API 与模板", R.drawable.inkask_ic_settings,
-                status = if (modelConfigured) "已配置" else "未配置", action = openSettings,
+                "设置", R.drawable.inkask_ic_settings,
+                status = if (modelConfigured) "模型已配置" else "配置模型", action = openSettings,
             )
         }
     }

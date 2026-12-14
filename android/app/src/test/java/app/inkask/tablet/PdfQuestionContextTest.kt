@@ -32,4 +32,11 @@ class PdfQuestionContextTest {
     private fun page(number: Int, source: String, status: String, text: String) =
         JSONObject().put("page", number).put("source", source).put("status", status)
             .put("text", text).put("words", JSONArray())
+
+    @Test fun checksThePreviousTwoPagesFirstWhenLookingForANumberedStatement() {
+        assertEquals(listOf(151, 150, 153, 149, 154, 155), nearbyStatementPages(200, 152))
+        assertEquals(listOf(2, 3), nearbyStatementPages(3, 1))
+        assertEquals(listOf(2, 1), nearbyStatementPages(3, 3))
+        assertEquals(emptyList<Int>(), nearbyStatementPages(1, 1))
+    }
 }

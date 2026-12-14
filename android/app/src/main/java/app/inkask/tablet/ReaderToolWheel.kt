@@ -41,7 +41,8 @@ private enum class ReaderToolSection(val title: String) { Pen("手写笔"), More
 internal fun ReaderToolWheel(
     anchor: Rect?, vertical: Boolean, zoom: Float, isAnswer: Boolean,
     changeZoom: (Float) -> Unit, resetZoom: () -> Unit, dismiss: () -> Unit,
-    actions: List<ReaderWheelAction>, inkTool: PdfInkTool, selectInk: (PdfInkTool) -> Unit,
+    actions: List<ReaderWheelAction>, preferences: ReaderPreferences,
+    journal: InkJournal, replay: (PdfInkEdit) -> Unit,
     more: @Composable ColumnScope.() -> Unit,
 ) {
     var section by remember { mutableStateOf<ReaderToolSection?>(null) }
@@ -49,8 +50,17 @@ internal fun ReaderToolWheel(
     if (current != null) {
         ReaderPopover(anchor, vertical, current.title, dismiss = dismiss) {
             ReaderToolAction("返回圆盘", R.drawable.inkask_ic_chevron_left) { section = null }
-            if (current == ReaderToolSection.Pen) ReaderInkOptions(inkTool) { selectInk(it); dismiss() }
-            else more()
+            if (current == ReaderToolSection.Pen) {
+                ReaderInkOptions(preferences)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ReaderToolAction("撤销", R.drawable.inkask_ic_undo, Modifier.weight(1f), enabled = journal.canUndo) {
+                        journal.undo()?.let(replay)
+                    }
+                    ReaderToolAction("重做", R.drawable.inkask_ic_redo, Modifier.weight(1f), enabled = journal.canRedo) {
+                        journal.redo()?.let(replay)
+                    }
+                }
+            } else more()
         }
         return
     }

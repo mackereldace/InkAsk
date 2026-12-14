@@ -2,6 +2,13 @@ package app.inkask.tablet
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -15,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -22,6 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -70,7 +81,7 @@ internal fun ReaderToolsMore(export: (ExportKind) -> Unit, settings: () -> Unit,
         }
     }
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        ReaderToolTile("帮助与设置", R.drawable.inkask_ic_settings, Modifier.weight(1f), action = settings)
+        ReaderToolTile("设置", R.drawable.inkask_ic_settings, Modifier.weight(1f), action = settings)
         ReaderToolTile("返回资料库", R.drawable.inkask_ic_folder_open, Modifier.weight(1f), action = library)
     }
 }
@@ -106,22 +117,108 @@ internal fun ReaderToolTile(
 }
 
 @Composable
-internal fun ReaderInkOptions(tool: PdfInkTool, select: (PdfInkTool) -> Unit) {
-    Text("手写笔", Modifier.padding(start = 7.dp, top = 7.dp, bottom = 3.dp),
-        color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+private fun InkSamplePad(brush: InkBrush) {
+    val example = remember {
+        (0..100).map { i ->
+            val t = i / 100f
+            InkPoint(Offset(.1f + t * .8f, .55f + .20f * kotlin.math.sin(t * 11f)), 1f - kotlin.math.abs(2f * t - 1f))
+        }
+    }
+    val sample = remember { mutableStateListOf<InkPoint>() }
+    Box(Modifier.fillMaxWidth().height(112.dp).clip(ReaderCardShape).background(Bar)) {
+        Text("用笔试写", Modifier.padding(start = 12.dp, top = 7.dp), color = Muted, fontSize = 12.sp)
+        Canvas(Modifier.matchParentSize().semantics { contentDescription = "试写区，不保存笔迹" }.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                if (down.type != PointerType.Stylus) return@awaitEachGesture
+                fun add(at: Offset, pressure: Float) {
+                    val p = Offset(at.x / size.width, at.y / size.height)
+                    if (p.x !in 0f..1f || p.y !in 0f..1f || sample.size >= 2048) return
+                    sample.add(InkPoint(p, if (pressure.isFinite()) pressure.coerceIn(0f, 1f) else .5f))
+                }
+                sample.clear()
+                down.consume()
+                add(down.position, down.pressure)
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    event.changes.forEach { it.consume() }
+                    val pen = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!pen.pressed) break
+                    add(pen.position, pen.pressure)
+                }
+            }
+        }) {
+            drawInk(sample.ifEmpty { example }, PageSize(380, 76), 0, brush)
+        }
+    }
+}
+
+@Composable
+internal fun ReaderInkOptions(preferences: ReaderPreferences, preview: Boolean = false) {
+    val tool = preferences.inkTool
+    val brush = preferences.brush()
     Row(Modifier.fillMaxWidth().padding(bottom = 5.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for (option in PdfInkTool.entries) {
             val active = option == tool
-            Row(
-                Modifier.weight(1f).heightIn(min = 48.dp).clip(ToolControlShape)
+            Column(
+                Modifier.weight(1f).heightIn(min = 56.dp).clip(ToolControlShape)
                     .background(if (active) PaleGreen else Bar)
-                    .clickable(role = Role.Button) { select(option) }
+                    .clickable(role = Role.Button) { preferences.chooseTool(option) }
                     .semantics { contentDescription = "手写笔${option.title}"; selected = active },
-                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Icon(painterResource(option.icon), null, Modifier.size(15.dp), tint = if (active) Green else Muted)
                 Text(option.title, color = Ink, fontSize = 12.sp, maxLines = 1)
+            }
+        }
+    }
+    if (tool == PdfInkTool.Browse) {
+        Text("用手写笔翻页或选文。", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
+        return
+    }
+    if (tool == PdfInkTool.Eraser) {
+        Text("碰到笔迹即可整笔擦除。", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for (option in InkWidth.entries) {
+                val active = preferences.eraserSize == option
+                Box(Modifier.weight(1f).height(52.dp).clip(ToolControlShape)
+                    .background(if (active) PaleGreen else Bar).clickable(role = Role.RadioButton) {
+                        preferences.changeEraserSize(option)
+                    }.semantics { contentDescription = "橡皮大小" + option.title; selected = active },
+                    contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(26.dp * option.factor).background(Paper, CircleShape)
+                        .border(1.dp, if (active) Green else Muted, CircleShape))
+                }
+            }
+        }
+        return
+    }
+    if (preview) InkSamplePad(brush)
+    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp), verticalAlignment = Alignment.CenterVertically) {
+        InkTone.entries.forEach { tone ->
+            val active = tone == brush.tone
+            Box(Modifier.weight(1f).height(46.dp).clip(ToolControlShape)
+                .clickable(role = Role.RadioButton) { preferences.changeBrush(brush.copy(tone = tone)) }
+                .semantics { contentDescription = tone.title; selected = active }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(32.dp).then(if (active) Modifier.border(1.5.dp, tone.color, CircleShape) else Modifier)
+                    .padding(4.dp).background(tone.color, CircleShape), contentAlignment = Alignment.Center) {
+                    if (active) Icon(painterResource(R.drawable.inkask_ic_check), null, Modifier.size(14.dp), tint = Color.White)
+                }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        InkWidth.entries.forEach { width ->
+            val active = brush.width == width
+            Row(Modifier.weight(1f).heightIn(min = 44.dp).clip(ToolControlShape)
+                .background(if (active) PaleGreen else Bar).clickable(role = Role.RadioButton) {
+                    preferences.changeBrush(brush.copy(width = width))
+                }.semantics { contentDescription = "笔宽" + width.title; selected = active },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                Box(Modifier.width(22.dp).height((if (brush.marker) 6.dp else 2.5.dp) * width.factor)
+                    .background(brush.tone.color, CircleShape))
+                Text(width.title, fontSize = 12.sp, color = Ink, modifier = Modifier.padding(start = 6.dp))
             }
         }
     }

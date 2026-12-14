@@ -183,21 +183,26 @@ function renderPrompt(
 export function buildContext(input: BuildContextInput): ContextResult {
   const budget = Math.max(1, input.budget ?? DEFAULT_BUDGET);
   const targeted = targetedEvidence(input.project, input.note, input.question);
-  const coverage = [pageCoverage(input.project), ...targeted.missing.map(message => message + "。")].join(" ");
+  const baseCoverage = pageCoverage(input.project);
+  const missing = [...targeted.missing];
+  const describeCoverage = () => [baseCoverage, ...missing.map(message => message + "。")].join(" ");
+  let coverage = describeCoverage();
   const fixedSources = rootSources(input.note);
   const candidates = selectEvidence(input.project, input.note, input.question, targeted);
   const allHistory = currentHistory(input.note);
   const history = allHistory.slice(-MAX_HISTORY_MESSAGES);
+  if (allHistory.length > MAX_HISTORY_MESSAGES) {
+    while (history[0]?.role === "assistant") history.shift();
+  }
   const initialImages = imageOccurrences(input.note, history);
   let truncated =
     allHistory.length > MAX_HISTORY_MESSAGES ||
     initialImages > MAX_IMAGE_ATTACHMENTS;
-  let sourceCount = candidates.length;
   let historyStart = 0;
 
-  const makeSources = (count: number): Source[] => [
+  const makeSources = (blocks = candidates): Source[] => [
     ...fixedSources,
-    ...candidates.slice(0, count).map((candidate, index) => ({
+    ...blocks.map((candidate, index) => ({
       id: `S${index + fixedSources.length + 1}`,
       page: candidate.page,
       text: candidate.text,
@@ -213,33 +218,38 @@ export function buildContext(input: BuildContextInput): ContextResult {
     historyCost(selectedHistory) +
     imageOccurrences(input.note, selectedHistory) * APPROX_CHARS_PER_IMAGE;
 
-  let prompt = renderPrompt(input, coverage, makeSources(sourceCount), targeted.missing);
-  let selectedHistory = history.slice(historyStart);
+  const render = (blocks = candidates) => renderPrompt(input, coverage, makeSources(blocks), missing);
+  let prompt = render();
+  const required = new Set(targeted.blocks.map(block => block.id));
+  function dropSource(index = candidates.length - 1) {
+    const [dropped] = candidates.splice(index, 1);
+    if (required.has(dropped.id)) {
+      const message = "上下文空间不足，未附第 " + dropped.page + " 页的" + dropped.label;
+      if (!missing.includes(message)) missing.push(message);
+      coverage = describeCoverage();
+    }
+    truncated = true;
+    prompt = render();
+  }
 
-  while (targeted.blocks.length && cost(prompt, selectedHistory) > budget && historyStart < history.length) {
-    historyStart += 1;
-    truncated = true;
-    selectedHistory = history.slice(historyStart);
+  // A page that cannot fit even alone should not displace every smaller page
+  // and the entire conversation. Never silently cut through a statement or proof.
+  if (cost(prompt, []) > budget) {
+    for (let index = candidates.length - 1; index >= 0; index--) {
+      if (cost(render([candidates[index]]), []) > budget) dropSource(index);
+    }
   }
-  while (cost(prompt, selectedHistory) > budget && sourceCount > 0) {
-    sourceCount -= 1;
-    truncated = true;
-    prompt = renderPrompt(input, coverage, makeSources(sourceCount), targeted.missing);
-  }
-  while (
-    cost(prompt, selectedHistory) > budget &&
-    historyStart < history.length
-  ) {
-    historyStart += 1;
-    truncated = true;
-    selectedHistory = history.slice(historyStart);
-  }
-  while (
-    input.note.draftAssetIds.length < MAX_IMAGE_ATTACHMENTS &&
-    imageOccurrences(input.note, selectedHistory) > MAX_IMAGE_ATTACHMENTS &&
-    historyStart < history.length
-  ) {
-    historyStart += 1;
+  while (candidates.length && cost(prompt, []) > budget) dropSource();
+  // Remove optional matches before sacrificing recent complete turns.
+  const keep = Math.max(1, candidates.filter(block => required.has(block.id)).length);
+  while (candidates.length > keep && cost(prompt, history) > budget) dropSource();
+  let selectedHistory = history;
+  while (historyStart < history.length && (
+    cost(prompt, selectedHistory) > budget ||
+    imageOccurrences(input.note, selectedHistory) > MAX_IMAGE_ATTACHMENTS
+  )) {
+    historyStart++;
+    while (history[historyStart]?.role === "assistant") historyStart++;
     truncated = true;
     selectedHistory = history.slice(historyStart);
   }
@@ -247,7 +257,7 @@ export function buildContext(input: BuildContextInput): ContextResult {
 
   return {
     prompt,
-    sources: makeSources(sourceCount),
+    sources: makeSources(),
     coverage,
     truncated,
     history: selectedHistory,

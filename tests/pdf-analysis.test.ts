@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildContext } from "../src/core/context";
 import { pageEvidenceBlocks } from "../src/core/evidence-blocks";
-import { referenceStatementPages, selectEvidence } from "../src/core/evidence-retrieval";
+import { referenceStatementPages, selectEvidence, statementLookup } from "../src/core/evidence-retrieval";
 import { applicablePdfAnalysis, parsePdfAnalysis, pdfAnalysisPrompt } from "../src/core/pdf-analysis";
 import { DEFAULT_TEMPLATES } from "../src/core/templates";
 import type { Note, PageText, Project } from "../src/types";
@@ -114,5 +114,102 @@ describe("prioritizing an explicitly referenced PDF page or statement", () => {
     const result = buildContext({ project, note: withHistory, template, question: "请看第 150 页。", budget: 5_000 });
     expect(result.sources[1]?.page).toBe(150);
     expect(result.history).toEqual([]);
+  });
+});
+
+describe("whole-page retrieval and OCR references", () => {
+  const template = DEFAULT_TEMPLATES[0];
+  const note = { anchor: { page: 152, quote: "当且仅当", rects: [] }, inheritedHistory: [], messages: [], draftAssetIds: [] } as unknown as Note;
+  const project = { pages: [
+    { ...page(150, "前文\n定 理\n２ · ４。１５ 设 X 为赋范空间。\n证：构造分离超平面。"), source: "ocr" },
+    page(151, "接上页。证明结束。"),
+    page(152, "若 X 满足条件。\n\n当且仅当\n\n还需要验证逆命题。"),
+    page(153, "我们沿用定理 2.4.15。\n式 (2.4.15) 是公式。"),
+  ], document: { name: "书.pdf", pageCount: 200 }, assets: [] } as unknown as Project;
+  it("brings in a split OCR heading and the continuation from a follow-up", () => {
+    const child = { ...note, parentId: "n", branchQuote: "这比 2.4.15 更强" };
+    const result = buildContext({ project, note: child, template, question: "强在哪里？" });
+    expect(result.sources.map(s => s.page)).toEqual([152, 150, 151, 152]);
+    expect(result.sources[1].text).toContain("分离超平面");
+    expect(result.sources[1].label).toContain("OCR");
+    expect(result.sources.at(-1)?.text).toContain("验证逆命题");
+    expect(result.sources[2].text).toContain("证明结束");
+  });
+  it("prefers current references over inherited ones, and resolves bounded page ranges", () => {
+    const child = { ...note, branchQuote: "对比 2.4.15" };
+    const result = buildContext({ project, note: child, template, question: "对照第 151 到 152 页。" });
+    expect(result.sources.slice(1, 3).map(s => s.page)).toEqual([151, 152]);
+    expect(result.sources.filter(s => s.page === 152)).toHaveLength(2);
+    expect(result.sources.map(s => s.label).join()).not.toContain("编号");
+    expect(referenceStatementPages(project.pages, "式 (2.4.15) 与定理 2.4.1", 152)).toEqual([]);
+  });
+  it("uses a validated correction for a whole page and ignores a stale one", () => {
+    const corrected = buildContext({ project: { ...project, pages: annotated }, note, template, question: "第 150 页" });
+    expect(corrected.sources[1].text).toContain("凸集");
+    const stale = { ...annotated[0], text: "已手动重识别" };
+    expect(selectEvidence({ ...project, pages: [stale] }, note, "第 150 页")[0].text).toBe(stale.text);
+  });
+  it("uses nearby complete material, breaking equal keyword scores by distance", () => {
+    const candidates = [page(1, "局部紧致性\n\n结尾甲"), page(151, "局部紧致性\n\n结尾乙"), project.pages[2]];
+    const result = selectEvidence({ ...project, pages: candidates }, note, "局部紧致性");
+    expect(result.map(b => b.page)).toEqual([152, 151, 1]);
+    expect(result.every(b => b.text === candidates.find(p => p.page === b.page)!.text)).toBe(true);
+  });
+  it("keeps recent dialogue ahead of optional page matches and reports omitted targets", () => {
+    const history = [{ role: "user", content: "我的上一问" }, { role: "assistant", content: "刚才的回答" }] as const;
+    const withHistory = { ...note, inheritedHistory: [...history] };
+    const large = { ...project, pages: [project.pages[2], page(151, "逆命题".repeat(1500))] };
+    const result = buildContext({ project: large, note: withHistory, template, question: "这里的逆命题呢？", budget: 2400 });
+    expect(result.history).toEqual(history);
+    expect(result.sources.some(s => s.page === 151)).toBe(false);
+    const omitted = buildContext({ project: large, note, template, question: "第 151 页", budget: 2400 });
+    expect(omitted.prompt).toContain("未附第 151 页");
+    expect(omitted.sources.some(s => s.page === 151)).toBe(false);
+  });
+  it("keeps other requested pages and recent dialogue when a single page cannot fit", () => {
+    const history = [{ role: "user" as const, content: "紧致性" }, { role: "assistant" as const, content: "上一步" }];
+    const large = { ...project, pages: [page(150, "正文".repeat(4000)), ...project.pages.slice(1)] };
+    const result = buildContext({ project: large, note: { ...note, inheritedHistory: history }, template,
+      question: "第 150 至 151 页", budget: 2400 });
+    expect(result.history).toEqual(history);
+    expect(result.sources.some(s => s.page === 151 && s.text.includes("证明结束"))).toBe(true);
+    expect(result.sources.some(s => s.page === 150)).toBe(false);
+    expect(result.coverage).toContain("未附第 150 页");
+    expect(result.sources.map(s => s.id)).toEqual(result.sources.map((_, i) => "S" + (i + 1)));
+  });
+  it("stops nearby OCR after finding multiple numbers on the same page", () => {
+    const records = [page(150, "Theorem 2.4.15  2 conditions are sufficient.\n定 理 2.4.16 第二条")];
+    expect(statementLookup(records, "Compare 2.4.15 and 2.4.16.", 152))
+      .toEqual({ statements: [150], unresolved: false });
+    expect(statementLookup(records, "定理2.4.15和命题2.4.16", 152).unresolved).toBe(true);
+  });
+  it("reports a bounded explicit range and retains a quoted reference for a short follow-up", () => {
+    const long = buildContext({ project, note, template, question: "解释第 150 至 180 页。" });
+    expect(long.coverage).toContain("指定页超过 6 页");
+    const short = buildContext({ project, note: { ...note, parentId: "q1",
+      inheritedHistory: [{ role: "user", content: "2.4.15 的结论" }, { role: "assistant", content: "比较 9.9.9" }] },
+      template, question: "这又是为什么？" });
+    expect(short.sources[1].page).toBe(150);
+    expect(short.coverage).not.toContain("9.9.9");
+  });
+  it("finds the beginning of a selected proof continuation without an explicit number", () => {
+    const onProof = { ...note, anchor: { page: 151, quote: "再由连续性", rects: [] } };
+    const selected = selectEvidence({ ...project, pages: annotated }, onProof, "为什么成立？");
+    expect(selected.map(b => [b.page, b.role])).toEqual([[150, "theorem"], [150, "proof"], [151, "proof"]]);
+    expect(selected[2].text).toContain("f(y)≤f(z)");
+  });
+  it("recognizes traditional variants from Chinese OCR without rewriting the cited text", () => {
+    const original = "命題2.4.18 设 X 为赋范空间。";
+    const scanned = [page(152, original)];
+    expect(referenceStatementPages(scanned, "命题 2.4.18", 150)).toEqual([152]);
+    expect(scanned[0].text).toBe(original);
+  });
+  it("does not spend context on repeated running text, while keeping explicit requests", () => {
+    const duplicated = Array.from({ length: 20 }, (_, i) =>
+      page(130 + i, "泛函分析入门\n第 " + (130 + i) + " 页" + (i === 8 ? "\n谱半径的定义" : "")));
+    const textbook = { ...project, pages: [...duplicated, project.pages[2]] };
+    expect(selectEvidence(textbook, note, "泛函分析入门").map(b => b.page)).toEqual([152]);
+    expect(selectEvidence(textbook, note, "泛函分析入门的谱半径").map(b => b.page)).toEqual([152, 138]);
+    expect(selectEvidence(textbook, note, "泛函分析入门，第 143 页")[0].page).toBe(143);
   });
 });
