@@ -21,12 +21,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
-import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -244,6 +243,7 @@ internal fun Modifier.pdfInkInput(
     onBegin: suspend () -> Unit, onCommit: (PdfInkEdit) -> Unit,
 ): Modifier {
     val scope = rememberCoroutineScope()
+    val dispatch = LocalContext.current.mainActivity()?.penDispatch
     val currentViewport by rememberUpdatedState(viewport)
     val currentStrokes by rememberUpdatedState(strokes)
     val begin by rememberUpdatedState(onBegin)
@@ -262,15 +262,21 @@ internal fun Modifier.pdfInkInput(
             return if (normalized.x in 0f..1f && normalized.y in 0f..1f) inkOnPaper(normalized, layout.rotation) else null
         }
         awaitPointerEventScope {
-            var pointer: PointerId? = null
+            var contact: PenContact? = null
             var consumeUntilUp = false
             try {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     val raw = event.motionEvent
-                    val start = event.changes.firstOrNull { it.type.isInkPointer() && it.changedToDownIgnoreConsumed() && !it.isConsumed }
+                    if (raw?.actionMasked == MotionEvent.ACTION_DOWN && consumeUntilUp) {
+                        session.draft = null
+                        contact = null
+                        consumeUntilUp = false
+                    }
+                    val start = event.changes.firstOrNull { it.type.isInkPointer() && it.changedToDownIgnoreConsumed() }
                     val currentTool = preferences.inkTool
-                    if (pointer == null && currentTool != PdfInkTool.Browse && start != null) {
+                    if (contact == null && currentTool != PdfInkTool.Browse && start != null) {
+                        val accepted = PenContact.begin(raw, start) ?: continue
                         val hitNumber = window(start.position)?.let { point -> pageNumberBounds.values.any { it.contains(point) } } == true
                         if (hitNumber) continue
                         val page = layouts.entries.firstOrNull { (_, layout) -> paper(layout, start.position) != null }?.key
@@ -280,19 +286,23 @@ internal fun Modifier.pdfInkInput(
                             session.draft = PdfInkDraft(page, action, preferences.brush(action),
                                 eraserPixels * preferences.eraserSize.factor)
                             consumeUntilUp = true
-                            pointer = start.id
+                            contact = accepted
                             scope.launch { begin() }
                         }
                     }
                     if (!consumeUntilUp) continue
                     event.changes.forEach { it.consume() }
-                    val change = event.changes.firstOrNull { it.id == pointer }
+                    val active = contact
+                    if (raw == null && active?.isHandoff(dispatch?.current) == true) continue
+                    val change = active?.change(raw, event.changes)
                     val draft = session.draft
-                    if (draft != null && change != null) {
-                        val canceled = raw?.let { it.actionMasked == MotionEvent.ACTION_CANCEL ||
-                            (change.changedToUpIgnoreConsumed() && it.flags and MotionEvent.FLAG_CANCELED != 0) } ?: false
+                    val index = if (active != null && raw != null && change != null) active.index(raw, change, dispatch) else -1
+                    if (index < 0 || raw == null || change == null || draft == null) {
+                        session.draft = null
+                        contact = null
+                    } else {
                         val layout = layouts[draft.page]
-                        if (!canceled && layout != null) {
+                        if (layout != null) {
                             fun record(position: Offset, pressure: Float) {
                                 val point = paper(layout, position) ?: run {
                                     draft.eraserAt = null
@@ -312,30 +322,22 @@ internal fun Modifier.pdfInkInput(
                                     draft.eraserAt = point
                                 }
                             }
-                            val devicePen = raw?.let { motion ->
-                                (0 until motion.pointerCount).firstOrNull { index ->
-                                    val type = motion.getToolType(index)
-                                    type == MotionEvent.TOOL_TYPE_STYLUS || type == MotionEvent.TOOL_TYPE_ERASER
-                                }
-                            }
                             for ((i, sample) in change.historical.withIndex()) {
-                                val value = if (raw != null && devicePen != null && i < raw.historySize)
-                                    raw.getHistoricalPressure(devicePen, i) else change.pressure
-                                record(sample.position, value)
+                                val pressure = if (i < raw.historySize) raw.getHistoricalPressure(index, i) else change.pressure
+                                record(sample.position, pressure)
                             }
                             val pressure = if (change.pressed) change.pressure else draft.points.lastOrNull()?.pressure ?: .5f
                             record(change.position, pressure)
                         }
-                        if (canceled || change.changedToUpIgnoreConsumed()) {
-                            val released = raw?.actionMasked in setOf(MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP)
-                            if (!canceled && released) draft.finish()?.let(commit)
+                        if (!change.pressed) {
+                            draft.finish()?.let(commit)
                             session.draft = null
-                            pointer = null
+                            contact = null
                         }
                     }
-                    if (event.changes.none { it.pressed }) {
+                    if (event.changes.none { it.pressed } || raw?.actionMasked == MotionEvent.ACTION_CANCEL) {
                         session.draft = null
-                        pointer = null
+                        contact = null
                         consumeUntilUp = false
                     }
                 }

@@ -27,7 +27,12 @@ class MainActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
     }
 
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    internal val penDispatch = PenDispatch()
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        penDispatch.forward(event, ::dispatchReaderTouch)
+
+    private fun dispatchReaderTouch(event: MotionEvent): Boolean {
         val outsideTap = composerOutsideTap
         val dismissComposer = outsideTap?.isOutsideTap(event) == true
         val handled = answerPinch?.dispatch(event) { super.dispatchTouchEvent(it) } ?: super.dispatchTouchEvent(event)

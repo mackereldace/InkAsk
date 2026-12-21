@@ -26,6 +26,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
@@ -116,6 +117,7 @@ internal fun ReaderToolTile(
     ReaderToolAction(label, icon, modifier.clip(ToolControlShape).background(Bar), description = description, action = action)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun InkSamplePad(brush: InkBrush) {
     val example = remember {
@@ -131,6 +133,7 @@ private fun InkSamplePad(brush: InkBrush) {
             awaitEachGesture {
                 val down = awaitFirstDown(pass = PointerEventPass.Initial)
                 if (down.type != PointerType.Stylus) return@awaitEachGesture
+                val contact = PenContact.begin(currentEvent.motionEvent, down) ?: return@awaitEachGesture
                 fun add(at: Offset, pressure: Float) {
                     val p = Offset(at.x / size.width, at.y / size.height)
                     if (p.x !in 0f..1f || p.y !in 0f..1f || sample.size >= 2048) return
@@ -142,7 +145,12 @@ private fun InkSamplePad(brush: InkBrush) {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     event.changes.forEach { it.consume() }
-                    val pen = event.changes.firstOrNull { it.id == down.id } ?: break
+                    val raw = event.motionEvent
+                    val pen = contact.change(raw, event.changes)
+                    if (pen == null || raw == null || contact.index(raw, pen) < 0) {
+                        sample.clear()
+                        break
+                    }
                     if (!pen.pressed) break
                     add(pen.position, pen.pressure)
                 }
